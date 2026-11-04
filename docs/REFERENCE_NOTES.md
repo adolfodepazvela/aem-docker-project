@@ -1,0 +1,62 @@
+# Reference notes: `../aem-docker`
+
+Summary of the earlier reference repo and how this project differs from it.
+
+## What the reference repo contains
+
+| Path | What it is |
+|---|---|
+| `docker-compose.yaml` | Author + publish from `./sdk`, fixed host ports (9504/9505, debug 30316/30317), named repository volumes, logs bind-mounted to `./logs` |
+| `sdk/Dockerfile` | `FROM ubuntu-oracle-jdk21`, copies a specific quickstart jar, `-unpack` commented out, `CMD java ... -jar aem-quickstart.jar -p $PORT -r $RUNMODE -v -nofork` |
+| `aem-old/Dockerfile` | Same pattern for AEM 6.5 with `license.properties`, packages copied into `crx-quickstart/install/` |
+| `oracle11/Dockerfile` | Oracle's official two-stage OL8 + Oracle JDK 11 Dockerfile (tarball, SHA-256 check, `alternatives`, `-Xshare:dump`) |
+| `dispatcher/` | CentOS 7 + httpd + classic dispatcher module 4.3.6 downloaded at build, hand-written `dispatcher.any` pointing at `publisher:4503` |
+| `logs/` | Committed AEM log files |
+
+## Kept
+
+- **Start command**: `java $JVM_OPTS $DEBUG_OPTS -jar aem-quickstart.jar -r <runmode> -p <port> -v -nofork`.
+  `-nofork` keeps Java as PID 1 so Docker signals reach it; `-v` sends the log to stdout so
+  `docker logs` / `./aemctl logs` work.
+- **Volumes** on `crx-quickstart/repository` (and logs), so stop/start keeps content.
+- **Package install via `crx-quickstart/install/`**, in alphabetical order (README of the reference
+  repo documented the same ordering).
+- **Oracle JDK install pattern** from `oracle11/Dockerfile`: unpack to `/usr/java/jdk-NN`, register
+  binaries with `alternatives`, `java -Xshare:dump`, install `freetype fontconfig`.
+- **Separate author and publish images with run mode as a build arg**.
+
+## Changed, and why
+
+| Reference | This project | Why |
+|---|---|---|
+| Ubuntu / CentOS 7 base | `oraclelinux:${OL_VERSION}` (8 default, 9 works) | Task requirement; CentOS 7 is EOL |
+| Oracle JDK tarball only | RPM preferred (`dnf install`), tarball fallback | Task asks for the RPM; the JDKs available in this workspace are the Oracle tarballs `jdk-21.0.13.0.3_linux-{x64,aarch64}_bin.tar.gz`, so both are supported. Build fails if `java.vendor` is not Oracle |
+| Hard-coded jar name in Dockerfile | `aemctl build` picks the highest SDK version in `sdk/` and extracts the jar | Upgrades without editing files |
+| `-unpack` commented out | Unpack at build time | Faster first start (task requirement) |
+| Packages baked into the image | Packages mounted at `/packages` and copied into `install/` by `start.sh` | One image for all environments; `--packages DIR` per environment |
+| Root user | Non-root `aem` (uid 1000) | Task requirement / least privilege |
+| JDWP `address=30303` | `address=*:5005`, toggled with `AEM_DEBUG` | Java 9+ binds only to localhost without `*:`, so the old setting was unreachable from the host |
+| No Java 21 module flags | Adobe's recommended `--add-opens` flags for the SDK on Java 17/21 | Avoids reflective-access errors |
+| Fixed ports + fixed container names | Compose project per environment, slot-based ports, `aem-<name>-*` names | Several environments side by side |
+| Classic dispatcher 4.3.6 downloaded from `download.macromedia.com` on CentOS 7 | The **AEMaaCS dispatcher image from the same SDK's dispatcher tools** (`adobe/aem-cs/dispatcher-publish:<ver>`, loaded from the tools' `lib/*.tar.gz`), flexible-mode config mounted from `dispatcher/src`, validated with the SDK `validate.sh` | Matches what Cloud Service runs; the reference approach was not cleaner for AEMaaCS, so it was not reused |
+| `./logs` bind mount, logs committed to git | Named log volumes; `envs/`, logs, binaries git-ignored | Keeps the repo free of logs and licensed files |
+| `license.properties` and jars committed / present in the tree | Never copied; `sdk/license.properties` read only if present (SDK does not need one) | Licensed material must not reach GitHub |
+
+## Not copied
+
+No jars, JDK archives, `license.properties`, packages (`acs-aem-commons`, `aem-service-pkg-6.5.20.0`,
+groovy console, replication agents — these are AEM 6.5 packages anyway) or log files were copied.
+
+## Differences from the task document (and why)
+
+- **Oracle JDK source**: the task says "official RPM". RPMs are supported and preferred, but the
+  Oracle JDK files provided here are tarballs, so tarballs are accepted too. If no local file is found,
+  `aemctl build` tries Oracle's public download URL (works only for NFTC-licensed versions).
+- **SELinux label**: the task says `:Z`. The generated compose file uses `:z` (shared) for
+  `packages/` and `dispatcher/src`, because the same host folder is mounted by several
+  environments and `:Z` (private) would relabel it for one container only, breaking the others.
+- **Dispatcher health**: the dispatcher is "ready" when it answers HTTP without a 5xx through the
+  environment network (checked from the publish container), because the SDK default filters deny
+  most paths and a 404 is a valid "up" answer.
+- **Admin credentials**: the SDK default `admin/admin` is kept (and written to `envs/<name>/.env`),
+  since quickstart has no supported, stable way to set another password on the SDK's first start.

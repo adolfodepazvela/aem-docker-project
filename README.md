@@ -1,0 +1,197 @@
+# AEM SDK Docker environments
+
+Isolated, named **AEM as a Cloud Service SDK** environments in Docker. Each environment has an
+**Author**, a **Publish** and a **Dispatcher** container, its own network and volumes, and
+automatically assigned ports, so several environments can run side by side.
+
+- Host: **Oracle Linux 8+** (also tested on macOS with Docker Desktop)
+- Images: `oraclelinux:8` + **Oracle JDK 21**, latest AEM SDK found in `sdk/`
+- Dispatcher: the AEMaaCS dispatcher image from the same SDK's dispatcher tools
+- One CLI: `./aemctl`
+
+## Prerequisites
+
+| Need | Notes |
+|---|---|
+| Docker CE + Compose v2 | `sudo ./scripts/setup-host.sh` installs both on Oracle Linux 8+ |
+| `bash`, `jq`, `ss`, `unzip` | installed by `setup-host.sh` (`flock` is used when present) |
+| RAM | ~8 GB per environment at the default `--memory 4g` (2 JVMs). Use `--memory 2g` on small hosts |
+| Disk | ~7 GB for images + 3–5 GB per environment |
+| AEM SDK zip | see below |
+| Oracle JDK 21 for Linux | `jdk-21.x_linux-x64_bin.rpm` (or `.tar.gz`; `aarch64` on ARM hosts) |
+
+Check a host without changing anything: `./scripts/setup-host.sh --check`
+
+### Get the AEM SDK
+
+The SDK needs an Adobe login, so it is never downloaded automatically.
+
+1. Open [Adobe Software Distribution → AEM as a Cloud Service](https://experience.adobe.com/#/downloads/content/software-distribution/en/aemcloud.html)
+2. Filter **Software type: AEM SDK**, download the latest `aem-sdk-YYYY.MM.BUILD....zip`
+3. Copy the zip **unchanged** into `sdk/`
+
+You may keep several SDK zips in `sdk/`; `aemctl build` picks the **highest version** (parsed from the
+file name, not by date or alphabet) and prints which one it chose. Other zips such as the Forms add-on
+are ignored. A `sdk/license.properties` is used if present (the SDK does not need one).
+
+### Get Oracle JDK 21
+
+Download *Linux RPM* (preferred) or *Linux Compressed Archive* for your CPU from
+[oracle.com/java/technologies/downloads](https://www.oracle.com/java/technologies/downloads/#java21) and put
+it in the repo root or in `jdk/`. The build picks the file matching the Docker engine's CPU (x64 / aarch64).
+Pin a version with `JDK_VERSION=21.0.13.0.3 ./aemctl build`. The build fails if `java` is not Oracle's.
+
+## Quick start
+
+```bash
+sudo ./scripts/setup-host.sh        # once per host
+cp ~/Downloads/aem-sdk-*.zip sdk/   # plus the Oracle JDK file in the repo root
+./aemctl create dev                 # builds images on first use, starts, waits until ready
+```
+
+Then open <http://localhost:4502> (admin / admin).
+
+## CLI reference
+
+```
+./aemctl build [--sdk <zip>]            build/refresh images from latest SDK in sdk/
+./aemctl create <name> [--packages DIR] [--no-dispatcher] [--memory 4g]
+                       [--base-port PORT] [--dispatcher-src DIR] [--no-debug] [--no-wait]
+./aemctl start|stop|restart <name>
+./aemctl status [<name>]                health of each service + URLs
+./aemctl list                           all environments, ports, state
+./aemctl logs <name> [author|publish|dispatcher] [-f]
+./aemctl install <name> <package.zip>   push a package to a running env (author+publish)
+./aemctl destroy <name> [--keep-data]
+./aemctl help
+```
+
+- `<name>`: lowercase letters, digits, dashes. It becomes the Compose project `aem-<name>`, the
+  network `aem-<name>`, containers `aem-<name>-{author,publish,dispatcher}` and volumes
+  `aem-<name>-{author,publish}-{repo,logs}`.
+- `create` refuses an existing name (exit code 1, nothing changed). It waits until the login page
+  answers, all bundles are active and all packages are installed, printing progress; then prints a
+  summary with URLs, debug ports and where the admin credentials are (`envs/<name>/.env`).
+- `stop`/`start` keep all content (named volumes). `destroy` removes containers, network and volumes
+  and frees the port slot; `--keep-data` keeps the volumes (a new env with the same name reuses them).
+- Generated files: `envs/<name>/docker-compose.yml` + `envs/<name>/.env`, registry in `envs/registry.json`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AEMCTL_TIMEOUT` | `1800` | seconds `create`/`start` wait for readiness |
+| `AEMCTL_PKG_TIMEOUT` | `600` | extra seconds for packages after bundles are active |
+| `OL_VERSION` | `8` | Oracle Linux major version of the base image (`9` works) |
+| `JDK_VERSION` | newest found | pin an exact Oracle JDK version |
+| `AEMCTL_RUNTIME` | `docker` | `podman` to try Podman |
+| `AEMCTL_SKIP_DISPATCHER_VALIDATE` | `0` | `1` skips `validate.sh` during build |
+| `AEMCTL_REBUILD` | `0` | `1` rebuilds the base image too |
+
+## Ports
+
+Each environment gets the **lowest free slot N**. A slot is free only if it is not in the registry and
+none of its ports is listening on the host (`ss -ltn`, `lsof` on macOS) or published by any container.
+
+| Service | Formula | Slot 0 | Slot 1 | Slot 2 |
+|---|---|---|---|---|
+| Author HTTP | 4502 + 100·N | 4502 | 4602 | 4702 |
+| Publish HTTP | 4503 + 100·N | 4503 | 4603 | 4703 |
+| Dispatcher HTTP | 8080 + 100·N | 8080 | 8180 | 8280 |
+| Author debug (JDWP) | 5005 + 100·N | 5005 | 5105 | 5205 |
+| Publish debug (JDWP) | 5006 + 100·N | 5006 | 5106 | 5206 |
+
+`--base-port P` skips the slot logic and uses author = P with the same layout
+(publish P+1, dispatcher P+3578, debug P+503 / P+504). Allocation is guarded by `flock`
+(or a lock directory where `flock` is missing), so parallel `create`s never get the same slot.
+
+Debugging: attach your IDE to `localhost:<debug port>` (remote JVM debug, socket attach).
+Disable with `--no-debug`.
+
+## Packages
+
+Every `*.zip` in `packages/` (or the folder given with `--packages DIR`) is installed on **both**
+Author and Publish:
+
+1. The folder is mounted read-only at `/packages` in both containers.
+2. On every container start, `start.sh` copies new or changed zips into `crx-quickstart/install/`;
+   AEM's file installer installs them.
+3. `create`/`start` read each package's `META-INF/vault/properties.xml` and check
+   `/crx/packmgr/list.jsp`; any package not installed is reported by name.
+
+**Order**: files are processed in alphabetical file-name order (`LC_ALL=C`). Prefix names to control it:
+`01-core.zip`, `02-content.zip`, `10-config.zip`.
+
+To add a package to a running environment without restarting:
+`./aemctl install dev ./my-package.zip` (uploads and installs through Package Manager on both).
+
+## Dispatcher configuration
+
+`dispatcher/src` holds a flexible-mode AEMaaCS dispatcher config (the SDK default, copied from the
+SDK's dispatcher tools on the first build). Each environment mounts it read-only at `/mnt/dev/src`;
+the container applies it the same way the SDK's `docker_run.sh` does, with `AEM_HOST=publish` and
+`AEM_PORT=4503`, so it always fronts that environment's Publish.
+
+- Replace it with your project's `dispatcher/src` (from your AEM project's `dispatcher` module), or use
+  `./aemctl create <name> --dispatcher-src ../my-project/dispatcher/src` for one environment.
+- `./aemctl build` validates `dispatcher/src` with the SDK's `validate.sh`
+  (validator, `httpd -t` in the image, immutability check). Log: `.build/validate-dispatcher.log`.
+- After editing the config: `./aemctl restart <name>` (or `docker restart aem-<name>-dispatcher`).
+- Do not edit files marked "DO NOT EDIT" (immutable); the validator rejects changes to them.
+
+## Troubleshooting
+
+- **Out of memory / container exits with 137**: lower the heap with `--memory 2g`, or run fewer
+  environments. Docker Desktop: raise the memory limit in Settings → Resources.
+- **Slow first start**: the first start of a new repository takes 3–10 minutes (indexing, package
+  install). Later starts are faster. Watch with `./aemctl logs <name> author -f`. Raise
+  `AEMCTL_TIMEOUT` on slow hosts.
+- **SELinux denials** (`Permission denied` reading `/packages` or `/mnt/dev/src`): mounts use `:z`
+  (shared label). Check `ausearch -m avc -ts recent`. Folders on NFS/CIFS cannot be relabelled; copy
+  them to a local disk.
+- **Podman**: Oracle Linux 8 ships Podman, not Docker. `setup-host.sh` installs Docker CE (it removes
+  `podman-docker`/`buildah`/`runc` that conflict with `containerd.io`). To try Podman instead:
+  `AEMCTL_RUNTIME=podman ./aemctl ...` — needs `podman compose`; not tested.
+- **Port already in use**: `aemctl` skips busy slots automatically; `./aemctl list` shows what is used.
+- **Packages reported as not installed**: check `error.log` (`./aemctl logs <name> author`) and
+  `http://localhost:<author>/crx/packmgr`. Packages for AEM 6.5 do not work on the Cloud SDK.
+- **Dispatcher returns 404**: the default filters only allow typical site paths (`/content/...`, clientlibs).
+  Add allow rules in `dispatcher/src/conf.dispatcher.d/filters/filters.any`.
+- **Stale lock**: if a run was killed, `envs/.registry.lock(.d)` is cleaned automatically.
+
+## Upgrading to a newer SDK
+
+1. Drop the new `aem-sdk-*.zip` in `sdk/` (old ones may stay).
+2. `./aemctl build` → new images tagged with the new version (e.g. `aem-sdk-author:2026.11.30000`).
+3. New environments use the new version. Existing environments keep the version they were created
+   with (see `./aemctl list`). AEM SDK repositories cannot be upgraded in place; to move an
+   environment: `./aemctl destroy <name> && ./aemctl create <name>`.
+4. If you use your own dispatcher config, refresh its immutable files from the new SDK's
+   `dispatcher-tools/src` when `validate.sh` reports immutability errors.
+5. Remove old images when no environment uses them: `docker image rm aem-sdk-author:<old> ...`.
+
+## Repository layout
+
+```
+aemctl                       CLI
+docker/base/Dockerfile       Oracle Linux + Oracle JDK 21 + tools, user aem
+docker/aem/Dockerfile        author/publish image (run mode build arg)
+docker/aem/start.sh          container entrypoint (packages, JVM/debug options)
+docker/dispatcher/Dockerfile SDK dispatcher image + SDK helper scripts
+dispatcher/src/              default dispatcher config (flexible mode)
+templates/docker-compose.yml.tmpl
+scripts/setup-host.sh        host prerequisites for Oracle Linux 8+
+scripts/lib/*.sh             common, ports, registry, sdk/build, health checks
+tests/*.bats                 unit tests (bats tests/)
+sdk/  packages/  jdk/        drop folders (contents git-ignored)
+envs/                        generated per environment (git-ignored)
+docs/REFERENCE_NOTES.md      notes on the earlier aem-docker repo
+```
+
+## Development
+
+```bash
+shellcheck -x aemctl scripts/*.sh scripts/lib/*.sh docker/aem/start.sh
+bats tests/
+```
+
+Adobe and Oracle binaries are licensed: `.gitignore` keeps SDK zips, jars, JDK files,
+`license.properties`, packages and `envs/` out of git.

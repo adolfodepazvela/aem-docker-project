@@ -227,7 +227,7 @@ report_packages() {
     [ "$svc" = author ] && port=4502 || port=4503
     miss="$(packages_missing "$(ctr_name "$name" "$svc")" "$port" "$pkgs" | tr '\n' ' ')"
     if [ -n "${miss// /}" ]; then
-      warn "$svc: packages NOT installed: $miss"
+      warn "$svc: packages NOT installed: ${miss% }"
       bad=1
     fi
   done
@@ -350,7 +350,8 @@ cmd_install() {
     out="$($DOCKER exec "$c" curl -s --max-time 600 -u "$AEM_ADMIN_USER:$AEM_ADMIN_PASSWORD" \
             -F "file=@/tmp/$f" -F "name=${f%.zip}" -F force=true -F install=true \
             "http://localhost:$port/crx/packmgr/service.jsp" || true)"
-    $DOCKER exec "$c" rm -f "/tmp/$f" || true
+    # docker cp keeps the host file owner, so remove it as root.
+    $DOCKER exec -u 0 "$c" rm -f "/tmp/$f" || true
     if printf '%s' "$out" | grep -q 'code="200"'; then
       ok "$f installed on $svc"
     else
