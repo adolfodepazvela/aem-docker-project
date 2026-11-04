@@ -47,6 +47,25 @@ Summary of the earlier reference repo and how this project differs from it.
 No jars, JDK archives, `license.properties`, packages (`acs-aem-commons`, `aem-service-pkg-6.5.20.0`,
 groovy console, replication agents — these are AEM 6.5 packages anyway) or log files were copied.
 
+## AEM Forms add-on: sources
+
+The reference repo has no Forms setup. Sources used (checked 2026-11-04):
+
+- **Native OS libraries**: Adobe Experience League, *Installing 32 bit version of shared libraries*
+  <https://experienceleague.adobe.com/en/docs/experience-manager-learn/forms/adaptive-forms/installing-aem-form-on-linux>.
+  Packages (64-bit first, then `.i686`): expat, fontconfig, freetype, glibc, libcurl, libICE, libicu (both),
+  libSM, libuuid, libX11, libXau, libxcb, libXext, libXinerama, libXrandr, libXrender, nss-softokn-freebl, zlib.
+  Symlinks: `/usr/lib/libcurl.so`, `/usr/lib/libcrypto.so`, `/usr/lib/libssl.so` → newest 32-bit versions.
+  The page dates from 2020 and shows example versions (`libcrypto.so.1.1.1c`); `forms-native.sh`
+  resolves the newest installed file instead (OL8: `1.1.1k`, OL9: `3.x`). Verified that all packages
+  install on `oraclelinux:8` and `oraclelinux:9` for x86_64. `openssl-libs` is added explicitly because
+  the libcrypto/libssl symlinks need its i686 build; DejaVu fonts are added so rendering has fonts.
+- **Install of the `.far`**: *Set up local development environment for AEM Forms*
+  <https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/forms/setup-configure-migrate/setup-local-development-environment>:
+  put `aem-forms-addon-<version>.far` in `crx-quickstart/install` and (re)start AEM; use the add-on
+  that matches the SDK. That page does not list Linux native libraries (hence the source above).
+- On aarch64 there is no i686 multilib, so only the 64-bit libraries are installed (warning at build).
+
 ## Differences from the task document (and why)
 
 - **Oracle JDK source**: the task says "official RPM". RPMs are supported and preferred, but the
@@ -58,5 +77,10 @@ groovy console, replication agents — these are AEM 6.5 packages anyway) or log
 - **Dispatcher health**: the dispatcher is "ready" when it answers HTTP without a 5xx through the
   environment network (checked from the publish container), because the SDK default filters deny
   most paths and a 404 is a valid "up" answer.
+- **Forms images**: the task says to copy the `.far` into `install/` at image build time *and* to support
+  `create --no-forms`. Both are met by building two variants from one Dockerfile: `aem-sdk-<rm>:<sdk>`
+  (plain) and `aem-sdk-<rm>:<sdk>-forms`; they share all heavy layers.
+- **Forms version match**: "matches the SDK" is implemented as the same release id (last 6 digits, e.g.
+  `261000` = 2026.10), because the add-on build numbers are unrelated to the SDK build numbers.
 - **Admin credentials**: the SDK default `admin/admin` is kept (and written to `envs/<name>/.env`),
   since quickstart has no supported, stable way to set another password on the SDK's first start.

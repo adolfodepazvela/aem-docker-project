@@ -23,10 +23,11 @@ usage() {
 aemctl - isolated AEM as a Cloud Service SDK environments in Docker
 
 Usage:
-  ./aemctl build [--sdk <zip>]            build/refresh images from the latest SDK in sdk/
+  ./aemctl build [--sdk <zip>] [--no-forms]  build/refresh images from the latest SDK in sdk/
   ./aemctl create <name> [options]        create, start and wait for a new environment
         --packages DIR      packages folder for this env (default: ./packages)
         --no-dispatcher     do not run a dispatcher container
+        --no-forms          plain SDK, without the AEM Forms add-on
         --memory SIZE       max JVM heap per AEM instance, e.g. 2g, 4g (default 4g)
         --base-port PORT    use PORT as author HTTP port instead of the automatic slot
         --dispatcher-src DIR  dispatcher config folder (default: ./dispatcher/src)
@@ -78,26 +79,28 @@ fmt_elapsed() { printf '%02d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
 
 # --- build -------------------------------------------------------------------
 cmd_build() {
-  local sdk=""
+  local sdk="" forms=true
   while [ $# -gt 0 ]; do
     case "$1" in
       --sdk) sdk="${2:-}"; [ -n "$sdk" ] || die "--sdk needs a zip path"; shift 2 ;;
+      --no-forms) forms=false; shift ;;
       *) die "Unknown option for build: $1" ;;
     esac
   done
   detect_runtime
-  build_images "$sdk"
+  build_images "$sdk" "$forms"
 }
 
 # --- create ------------------------------------------------------------------
 cmd_create() {
   local name="${1:-}"; shift || true
   need_name "$name"
-  local pkgs="$PACKAGES_DIR_DEFAULT" disp=true mem=4g base="" dsrc="$DISPATCHER_SRC_DEFAULT" debug=true wait=true
+  local pkgs="$PACKAGES_DIR_DEFAULT" disp=true mem=4g base="" dsrc="$DISPATCHER_SRC_DEFAULT" debug=true wait=true forms=true
   while [ $# -gt 0 ]; do
     case "$1" in
       --packages) pkgs="${2:-}"; shift 2 ;;
       --no-dispatcher) disp=false; shift ;;
+      --no-forms) forms=false; shift ;;
       --memory) mem="${2:-}"; shift 2 ;;
       --base-port) base="${2:-}"; shift 2 ;;
       --dispatcher-src) dsrc="${2:-}"; shift 2 ;;
@@ -121,8 +124,18 @@ cmd_create() {
   detect_runtime
   if ! load_current; then
     log "Images not built yet - running build first"
-    build_images ""
+    build_images "" "$forms"
     load_current || die "Build finished but images are missing."
+  fi
+  local tag="$SDK_VERSION" fver=""
+  if [ "$forms" = "true" ]; then
+    if [ -n "${FORMS_VERSION:-}" ]; then
+      tag="$SDK_VERSION-forms"; fver="$FORMS_VERSION"
+    else
+      warn "No Forms images for SDK $SDK_VERSION - creating '$name' WITHOUT the AEM Forms add-on.
+  Put the add-on in sdk/ and run ./aemctl build to enable Forms."
+      forms=false
+    fi
   fi
   if [ "$disp" = "true" ] && [ ! -f "$dsrc/conf.dispatcher.d/dispatcher.any" ]; then
     die "No dispatcher config in $dsrc (expected conf.dispatcher.d/dispatcher.any)."
@@ -157,6 +170,9 @@ PUBLISH_DEBUG_PORT=$pdp
 PACKAGES_DIR=$pkgs
 DISPATCHER_SRC=$dsrc
 DISPATCHER_ENABLED=$disp
+AEM_IMAGE_TAG=$tag
+FORMS_ENABLED=$forms
+FORMS_VERSION=$fver
 AEM_JVM_OPTS="-Xms1g -Xmx$mem"
 AEM_DEBUG=$debug
 DISP_LOG_LEVEL=warn
@@ -167,7 +183,8 @@ AEM_ADMIN_PASSWORD=$AEM_ADMIN_PASSWORD
 EOF
   chmod 600 "$dir/.env"
   registry_set "$name" extra "$(jq -n --arg p "$pkgs" --arg d "$dsrc" --arg m "$mem" --argjson disp "$disp" \
-    '{packages_dir: $p, dispatcher_src: $d, memory: $m, dispatcher: $disp}')"
+    --argjson forms "$forms" --arg fv "$fver" \
+    '{packages_dir: $p, dispatcher_src: $d, memory: $m, dispatcher: $disp, forms: $forms, forms_version: $fv}')"
 
   log "Starting environment '$name' (project aem-$name)"
   if ! env_compose "$name" up -d; then
@@ -181,14 +198,15 @@ EOF
 
 # --- readiness -----------------------------------------------------------------
 wait_ready() {
-  local name="$1" start now el a p d last="" line disp pkgs bundles_at=""
+  local name="$1" start now el a p d last="" line disp pkgs bundles_at="" forms
   disp="$(env_get "$name" DISPATCHER_ENABLED)"
+  forms="$(env_get "$name" FORMS_ENABLED)"
   pkgs="$(env_get "$name" PACKAGES_DIR)"
   start="$(date +%s)"
   log "Waiting for '$name' to be ready (timeout ${WAIT_TIMEOUT}s; first start usually takes 3-10 min)"
   while :; do
-    a="$(aem_service_state "$name" author 4502 "$pkgs")"
-    p="$(aem_service_state "$name" publish 4503 "$pkgs")"
+    a="$(aem_service_state "$name" author 4502 "$pkgs" "$forms")"
+    p="$(aem_service_state "$name" publish 4503 "$pkgs" "$forms")"
     if [ "$disp" = "true" ]; then d="$(dispatcher_state "$name")"; else d="disabled"; fi
     now="$(date +%s)"; el=$(( now - start ))
     line="author: $a | publish: $p | dispatcher: $d"
@@ -200,19 +218,22 @@ wait_ready() {
     case "$p" in missing|stopped) die "publish container is $p - see ./aemctl logs $name publish" ;; esac
     if [ "$a" = ready ] && [ "$p" = ready ] && { [ "$d" = ready ] || [ "$d" = disabled ]; }; then
       ok "'$name' is ready after $(fmt_elapsed "$el")"
+      [ "$forms" != "true" ] || report_forms "$name" || true
       return 0
     fi
-    # Bundles active but packages still missing -> give packages PKG_TIMEOUT, then report them.
+    # Bundles active but Forms/packages still pending -> give them PKG_TIMEOUT, then report.
     case "$a$p" in
-      *packages-pending*)
+      *packages-pending*|*forms-pending*)
         [ -n "$bundles_at" ] || bundles_at="$now"
         if [ $(( now - bundles_at )) -ge "$PKG_TIMEOUT" ]; then
-          report_packages "$name"
+          [ "$forms" != "true" ] || report_forms "$name" || true
+          report_packages "$name" || true
           return 1
         fi ;;
     esac
     if [ "$el" -ge "$WAIT_TIMEOUT" ]; then
       warn "Timed out after ${WAIT_TIMEOUT}s. Last state: $line"
+      [ "$forms" != "true" ] || report_forms "$name" || true
       report_packages "$name" || true
       return 1
     fi
@@ -235,6 +256,25 @@ report_packages() {
   [ "$bad" -eq 0 ]
 }
 
+# Report Forms add-on bundles (symbolic name contains "forms") that are not active.
+report_forms() {
+  local name="$1" svc port c probs bad=0
+  for svc in author publish; do
+    [ "$svc" = author ] && port=4502 || port=4503
+    c="$(ctr_name "$name" "$svc")"
+    probs="$(forms_bundles_problems "$c" "$port")"
+    if [ "$probs" = "no-forms-addon" ]; then
+      warn "$svc: AEM Forms add-on NOT installed (no forms foundation bundle)"; bad=1
+    elif [ -n "$probs" ]; then
+      warn "$svc: Forms bundles NOT active:"
+      printf '%s\n' "$probs" | sed 's/^/        /' >&2; bad=1
+    else
+      ok "$svc: AEM Forms add-on active ($(forms_bundle_count "$c" "$port") forms bundles)"
+    fi
+  done
+  [ "$bad" -eq 0 ]
+}
+
 print_summary() {
   local name="$1" disp
   disp="$(env_get "$name" DISPATCHER_ENABLED)"
@@ -247,6 +287,11 @@ print_summary() {
     printf '  %-12s %-32s %s\n' dispatcher "http://localhost:$(env_get "$name" DISPATCHER_PORT)" "-"
   else
     printf '  %-12s %-32s %s\n' dispatcher "(disabled)" "-"
+  fi
+  if [ "$(env_get "$name" FORMS_ENABLED)" = "true" ]; then
+    echo "  AEM Forms:   add-on $(env_get "$name" FORMS_VERSION)"
+  else
+    echo "  AEM Forms:   not installed"
   fi
   echo "  Admin login: $(env_get "$name" AEM_ADMIN_USER) / (password in envs/$name/.env, AEM_ADMIN_PASSWORD)"
   echo "  Packages:    $(env_get "$name" PACKAGES_DIR)"
@@ -274,20 +319,25 @@ cmd_restart() {
 
 cmd_status() {
   detect_runtime
-  local names n svc c st h r pkgs port url
+  local names n svc c st h r pkgs port url forms
   if [ -n "${1:-}" ]; then need_env "$1"; names="$1"; else names="$(registry_names)"; fi
   [ -n "$names" ] || { echo "No environments. Create one with ./aemctl create <name>"; return 0; }
   for n in $names; do
     [ -f "$ENVS_DIR/$n/.env" ] || { warn "$n is in the registry but envs/$n is missing"; continue; }
     pkgs="$(env_get "$n" PACKAGES_DIR)"
-    echo "Environment: $n (SDK $(env_get "$n" SDK_VERSION))"
+    forms="$(env_get "$n" FORMS_ENABLED)"
+    if [ "$forms" = "true" ]; then
+      echo "Environment: $n (SDK $(env_get "$n" SDK_VERSION), Forms add-on $(env_get "$n" FORMS_VERSION))"
+    else
+      echo "Environment: $n (SDK $(env_get "$n" SDK_VERSION), no Forms)"
+    fi
     printf '  %-11s %-10s %-10s %-34s %s\n' SERVICE STATE HEALTH URL READINESS
     for svc in author publish dispatcher; do
       c="$(ctr_name "$n" "$svc")"
       st="$(ctr_state "$c")"; h="$(ctr_health "$c")"
       case "$svc" in
-        author) port=4502; url="http://localhost:$(env_get "$n" AUTHOR_PORT)"; r="$(aem_service_state "$n" author "$port" "$pkgs")" ;;
-        publish) port=4503; url="http://localhost:$(env_get "$n" PUBLISH_PORT)"; r="$(aem_service_state "$n" publish "$port" "$pkgs")" ;;
+        author) port=4502; url="http://localhost:$(env_get "$n" AUTHOR_PORT)"; r="$(aem_service_state "$n" author "$port" "$pkgs" "$forms")" ;;
+        publish) port=4503; url="http://localhost:$(env_get "$n" PUBLISH_PORT)"; r="$(aem_service_state "$n" publish "$port" "$pkgs" "$forms")" ;;
         dispatcher)
           if [ "$(env_get "$n" DISPATCHER_ENABLED)" != "true" ]; then st=disabled; h=-; url=-; r=-
           else url="http://localhost:$(env_get "$n" DISPATCHER_PORT)"; r="$(dispatcher_state "$n")"; fi ;;
@@ -299,9 +349,9 @@ cmd_status() {
 }
 
 cmd_list() {
-  local names n st a p d
+  local names n st a p d f
   names="$(registry_names)"
-  printf '%-16s %-6s %-7s %-7s %-10s %-11s %-10s %-14s %s\n' NAME SLOT AUTHOR PUBLISH DISPATCHER DEBUG STATE SDK CREATED
+  printf '%-16s %-6s %-7s %-7s %-10s %-11s %-10s %-14s %-6s %s\n' NAME SLOT AUTHOR PUBLISH DISPATCHER DEBUG STATE SDK FORMS CREATED
   [ -n "$names" ] || return 0
   if [ -z "${DOCKER:-}" ]; then detect_runtime; fi
   for n in $names; do
@@ -312,10 +362,11 @@ cmd_list() {
     elif [ "$a" = running ] || [ "$p" = running ]; then st=partial
     else st=stopped; fi
     [ "$(registry_get "$n" .extra.dispatcher)" = "false" ] && d="off" || d="$(registry_get "$n" .ports.dispatcher)"
-    printf '%-16s %-6s %-7s %-7s %-10s %-11s %-10s %-14s %s\n' "$n" \
+    [ "$(registry_get "$n" .extra.forms)" = "true" ] && f="yes" || f="no"
+    printf '%-16s %-6s %-7s %-7s %-10s %-11s %-10s %-14s %-6s %s\n' "$n" \
       "$(registry_get "$n" '.slot // "custom"')" "$(registry_get "$n" .ports.author)" "$(registry_get "$n" .ports.publish)" \
       "$d" "$(registry_get "$n" .ports.author_debug)/$(registry_get "$n" .ports.publish_debug)" \
-      "$st" "$(registry_get "$n" .sdk_version)" "$(registry_get "$n" .created)"
+      "$st" "$(registry_get "$n" .sdk_version)" "$f" "$(registry_get "$n" .created)"
   done
 }
 

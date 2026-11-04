@@ -11,7 +11,7 @@ x-aem: &aem
 services:
   author:
     <<: *aem
-    image: aem-sdk-author:${SDK_VERSION}
+    image: aem-sdk-author:${AEM_IMAGE_TAG}
     container_name: aem-${ENV_NAME}-author
     hostname: author
     environment:
@@ -19,6 +19,8 @@ services:
       AEM_JVM_OPTS: ${AEM_JVM_OPTS}
       AEM_DEBUG: ${AEM_DEBUG}
       AEM_DEBUG_PORT: "5005"
+      AEM_ADMIN_USER: ${AEM_ADMIN_USER}
+      AEM_ADMIN_PASSWORD: ${AEM_ADMIN_PASSWORD}
     ports:
       - "${AUTHOR_PORT}:4502"
       - "${AUTHOR_DEBUG_PORT}:5005"
@@ -36,7 +38,7 @@ services:
 
   publish:
     <<: *aem
-    image: aem-sdk-publish:${SDK_VERSION}
+    image: aem-sdk-publish:${AEM_IMAGE_TAG}
     container_name: aem-${ENV_NAME}-publish
     hostname: publish
     environment:
@@ -44,6 +46,8 @@ services:
       AEM_JVM_OPTS: ${AEM_JVM_OPTS}
       AEM_DEBUG: ${AEM_DEBUG}
       AEM_DEBUG_PORT: "5005"
+      AEM_ADMIN_USER: ${AEM_ADMIN_USER}
+      AEM_ADMIN_PASSWORD: ${AEM_ADMIN_PASSWORD}
     ports:
       - "${PUBLISH_PORT}:4503"
       - "${PUBLISH_DEBUG_PORT}:5005"

@@ -141,24 +141,89 @@ jdk_download() {
   echo "$AEMCTL_ROOT/jdk/jdk-${ver}_linux-${arch}_bin.rpm"
 }
 
+# --- AEM Forms add-on ------------------------------------------------------
+# aem-forms-addon-2026.10.26.00-28607-00-261000.far
+#   -> version 2026.10.26.00-28607-00-261000, release id 261000 (= SDK release 2026.10)
+forms_version_of() { basename "$1" | sed -nE 's/^aem-forms-addon-(.+)\.far$/\1/p'; }
+release_id_of()    { echo "$1" | sed -nE 's/.*-([0-9]{6})$/\1/p'; }
+
+# Print every available .far: loose files in sdk/ plus those extracted from
+# sdk/aem-forms-addon-sdk-*.zip into $BUILD_DIR/forms/.
+forms_candidates() {
+  local z f names
+  for z in "$SDK_DIR"/aem-forms-addon-sdk-*.zip; do
+    [ -f "$z" ] || continue
+    if have unzip; then
+      names="$(unzip -Z1 "$z" 2>/dev/null | grep -E '(^|/)aem-forms-addon-[^/]+\.far$' || true)"
+      for f in $names; do
+        if [ ! -f "$BUILD_DIR/forms/$(basename "$f")" ]; then
+          log "Extracting $(basename "$f") from $(basename "$z")"
+          mkdir -p "$BUILD_DIR/forms"
+          unzip -o -q -j "$z" "$f" -d "$BUILD_DIR/forms" || warn "Could not extract $f from $z"
+        fi
+      done
+    fi
+  done
+  for f in "$SDK_DIR"/aem-forms-addon-*.far "$BUILD_DIR"/forms/aem-forms-addon-*.far; do
+    [ -f "$f" ] && [ -n "$(forms_version_of "$f")" ] && echo "$f"
+  done
+  return 0
+}
+
+# forms_select SDK_FULL_VERSION -> path of the add-on for this SDK (or nothing).
+# Match = same release id as the SDK (e.g. -261000). Otherwise the latest add-on, with a warning.
+forms_select() {
+  local rel f list match latest
+  rel="$(release_id_of "$1")"
+  list="$(forms_candidates | while read -r f; do printf '%s %s\n' "$(forms_version_of "$f")" "$f"; done \
+          | sort -t' ' -k1,1V | awk '!seen[$1]++')"
+  if [ -z "$list" ]; then
+    warn "No AEM Forms add-on (.far) in $SDK_DIR - continuing WITHOUT Forms.
+  To add Forms: download 'AEM Forms add-on' for the SDK from Software Distribution, put the zip or .far in sdk/, and run ./aemctl build"
+    return 0
+  fi
+  match="$(printf '%s\n' "$list" | while read -r v f; do
+             [ -n "$rel" ] && [ "$(release_id_of "$v")" = "$rel" ] && echo "$f"; done | tail -n1)"
+  if [ -n "$match" ]; then
+    echo "$match"; return 0
+  fi
+  latest="$(printf '%s\n' "$list" | tail -n1 | awk '{print $2}')"
+  warn "No AEM Forms add-on matches SDK $1 (release ${rel:-?}); using the latest: $(basename "$latest").
+  Mismatched SDK/add-on versions can fail at startup - download the add-on that matches the SDK."
+  echo "$latest"
+}
+
 # --- Image builds ----------------------------------------------------------
 load_current() {
   [ -f "$CURRENT_FILE" ] || return 1
   # shellcheck disable=SC1090
   . "$CURRENT_FILE"
   [ -n "${SDK_VERSION:-}" ] && image_exists "aem-sdk-author:$SDK_VERSION" \
-    && image_exists "aem-sdk-publish:$SDK_VERSION" && image_exists "aem-sdk-dispatcher:$SDK_VERSION"
+    && image_exists "aem-sdk-publish:$SDK_VERSION" && image_exists "aem-sdk-dispatcher:$SDK_VERSION" || return 1
+  if [ -n "${FORMS_VERSION:-}" ]; then
+    image_exists "aem-sdk-author:$SDK_VERSION-forms" && image_exists "aem-sdk-publish:$SDK_VERSION-forms" || FORMS_VERSION=""
+  fi
+  return 0
 }
 
-# build_images [SDK_ZIP]
+# build_images [SDK_ZIP] [FORMS=true|false]
 build_images() {
-  local zip dir full short dtv arch jdk jdkver base ctx
+  local zip dir full short dtv arch jdk jdkver base ctx forms="${2:-true}" far="" fver=""
   zip="$(sdk_select "${1:-}")"
   full="$(sdk_full_version "$zip")"
   short="$(sdk_short_version "$full")"
   log "Selected AEM SDK ${_C_BOLD}$full${_C_OFF} ($(basename "$zip"))"
   dir="$(sdk_extract "$zip")"
   dtv="$(dispatcher_tools_version "$dir")"
+  if [ "$forms" = "true" ]; then
+    far="$(forms_select "$full")"
+    if [ -n "$far" ]; then
+      fver="$(forms_version_of "$far")"
+      log "Selected AEM Forms add-on ${_C_BOLD}$fver${_C_OFF} ($(basename "$far"))"
+    fi
+  else
+    log "Skipping the AEM Forms add-on (--no-forms)"
+  fi
 
   # 1. Base image: Oracle Linux + Oracle JDK 21
   arch="$(engine_arch)"
@@ -187,9 +252,10 @@ build_images() {
 
   # 2. Author + publish images (one Dockerfile; run mode via build arg)
   ctx="$BUILD_DIR/ctx/aem"
-  rm -rf "$ctx"; mkdir -p "$ctx"
+  rm -rf "$ctx"; mkdir -p "$ctx/forms"
   stage_file "$(first_match "$dir"/aem-sdk-quickstart-*.jar)" "$ctx/aem-quickstart.jar"
-  cp "$AEMCTL_ROOT/docker/aem/start.sh" "$ctx/start.sh"
+  cp "$AEMCTL_ROOT/docker/aem/start.sh" "$AEMCTL_ROOT/docker/aem/forms-native.sh" "$ctx/"
+  [ -z "$far" ] || stage_file "$far" "$ctx/forms/$(basename "$far")"
   if [ -f "$SDK_DIR/license.properties" ]; then
     cp "$SDK_DIR/license.properties" "$ctx/license.properties"
     log "Including sdk/license.properties"
@@ -197,10 +263,26 @@ build_images() {
   local rm
   for rm in author publish; do
     log "Building aem-sdk-$rm:$short"
-    $DOCKER build -t "aem-sdk-$rm:$short" -f "$AEMCTL_ROOT/docker/aem/Dockerfile" \
+    $DOCKER build -t "aem-sdk-$rm:$short" -f "$AEMCTL_ROOT/docker/aem/Dockerfile" --target aem \
       --build-arg BASE_IMAGE="$base" --build-arg AEM_RUNMODE="$rm" \
       --build-arg SDK_VERSION="$full" "$ctx" || die "aem-sdk-$rm image build failed"
+    if [ -n "$far" ]; then
+      log "Building aem-sdk-$rm:$short-forms (Forms add-on $fver)"
+      $DOCKER build -t "aem-sdk-$rm:$short-forms" -f "$AEMCTL_ROOT/docker/aem/Dockerfile" --target forms \
+        --build-arg BASE_IMAGE="$base" --build-arg AEM_RUNMODE="$rm" \
+        --build-arg SDK_VERSION="$full" --build-arg FORMS_VERSION="$fver" "$ctx" \
+        || die "aem-sdk-$rm:$short-forms image build failed"
+    fi
   done
+  if [ "$arch" = "aarch64" ] && [ -n "$far" ]; then
+    warn "Docker engine is aarch64: Forms installs, but Forms native features (PDF/XFA rendering) need x86_64."
+  fi
+
+  # Keep the Forms state of an earlier build when this one was --no-forms and the images still exist.
+  if [ "$forms" != "true" ] && [ -f "$CURRENT_FILE" ]; then
+    fver="$(sed -nE 's/^FORMS_VERSION=(.*)$/\1/p' "$CURRENT_FILE")"
+    if [ -n "$fver" ] && ! image_exists "aem-sdk-author:$short-forms"; then fver=""; fi
+  fi
 
   # 3. Dispatcher image from the SDK dispatcher tools
   local sdkimg="adobe/aem-cs/dispatcher-publish:$dtv" tar
@@ -229,8 +311,12 @@ DISPATCHER_TOOLS_VERSION=$dtv
 DISPATCHER_TOOLS_DIR=$dir/dispatcher-tools
 JDK_VERSION_BUILT=$jdkver
 BASE_IMAGE=$base
+FORMS_VERSION=$fver
 EOF
   ok "Images ready: aem-sdk-author:$short aem-sdk-publish:$short aem-sdk-dispatcher:$short ($base)"
+  if [ -n "$fver" ]; then
+    ok "Forms images ready: aem-sdk-author:$short-forms aem-sdk-publish:$short-forms (add-on $fver)"
+  fi
 }
 
 # Populate dispatcher/src from the SDK default config when no project config exists.

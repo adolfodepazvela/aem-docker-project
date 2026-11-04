@@ -7,6 +7,7 @@ automatically assigned ports, so several environments can run side by side.
 - Host: **Oracle Linux 8+** (also tested on macOS with Docker Desktop)
 - Images: `oraclelinux:8` + **Oracle JDK 21**, latest AEM SDK found in `sdk/`
 - Dispatcher: the AEMaaCS dispatcher image from the same SDK's dispatcher tools
+- Optional **AEM Forms add-on** (`.far`) on Author and Publish, matched to the SDK version
 - One CLI: `./aemctl`
 
 ## Prerequisites
@@ -34,6 +35,13 @@ You may keep several SDK zips in `sdk/`; `aemctl build` picks the **highest vers
 file name, not by date or alphabet) and prints which one it chose. Other zips such as the Forms add-on
 are ignored. A `sdk/license.properties` is used if present (the SDK does not need one).
 
+### Get the AEM Forms add-on (optional)
+
+On the same Software Distribution page, filter **Software type: AEM Forms add-on** (or search
+"Forms add-on") and download the add-on **for the same SDK release**. Put the zip
+(`aem-forms-addon-sdk-*.zip`) or the `.far` inside it (`aem-forms-addon-YYYY.MM.DD.00-BUILD-00-RRRRRR.far`)
+into `sdk/`. See [AEM Forms add-on](#aem-forms-add-on) below.
+
 ### Get Oracle JDK 21
 
 Download *Linux RPM* (preferred) or *Linux Compressed Archive* for your CPU from
@@ -54,8 +62,8 @@ Then open <http://localhost:4502> (admin / admin).
 ## CLI reference
 
 ```
-./aemctl build [--sdk <zip>]            build/refresh images from latest SDK in sdk/
-./aemctl create <name> [--packages DIR] [--no-dispatcher] [--memory 4g]
+./aemctl build [--sdk <zip>] [--no-forms]  build/refresh images from latest SDK in sdk/
+./aemctl create <name> [--packages DIR] [--no-dispatcher] [--no-forms] [--memory 4g]
                        [--base-port PORT] [--dispatcher-src DIR] [--no-debug] [--no-wait]
 ./aemctl start|stop|restart <name>
 ./aemctl status [<name>]                health of each service + URLs
@@ -123,6 +131,25 @@ Author and Publish:
 To add a package to a running environment without restarting:
 `./aemctl install dev ./my-package.zip` (uploads and installs through Package Manager on both).
 
+## AEM Forms add-on
+
+| | |
+|---|---|
+| Source | `sdk/aem-forms-addon-*.far`, or the `.far` inside `sdk/aem-forms-addon-sdk-*.zip` (extracted to `.build/forms/`) |
+| Selection | the add-on whose release id (last part, e.g. `-261000`) equals the SDK's (`aem-sdk-2026.10.29251.20261029T165345Z-261000`). If none matches, the **latest** add-on is used and a warning is printed — mismatched versions can fail at startup |
+| Images | `aem-sdk-author:<sdk>-forms` / `aem-sdk-publish:<sdk>-forms`, built from the plain images' layers (target `forms` in `docker/aem/Dockerfile`) |
+| Install | the `.far` is copied into `crx-quickstart/install/` **at image build time**, so it installs on the first start on both Author and Publish. `start.sh` copies `packages/` only **after** the Forms bundles are active, so your packages can depend on Forms |
+| Native libraries | `docker/aem/forms-native.sh`: Adobe's list of 64-bit + 32-bit (`i686`) libraries (expat, fontconfig, freetype, glibc, libcurl, libICE, libicu, libSM, libuuid, libX11, libXau, libxcb, libXext, libXinerama, libXrandr, libXrender, nss-softokn-freebl, zlib) and the `libcurl.so` / `libcrypto.so` / `libssl.so` symlinks in `/usr/lib`. Source in `docs/REFERENCE_NOTES.md` |
+| Readiness | `create`/`start` check `/system/console/bundles.json` on Author and Publish: every bundle whose symbolic name contains `forms` must be Active (or Fragment), and the add-on's forms-foundation bundle must exist. Bundles that are not active are listed by name |
+| Without Forms | `./aemctl create <name> --no-forms` uses the plain images. `./aemctl build --no-forms` skips the Forms images. With no add-on in `sdk/`, the build continues without Forms and warns |
+
+- `./aemctl list` shows a FORMS column; `./aemctl status` shows the add-on version.
+- **ARM hosts** (Apple Silicon, aarch64): 32-bit `i686` libraries do not exist there. The add-on installs
+  and its bundles start, but Forms native features (PDF/XFA rendering, Document of Record) need x86_64.
+- The `aem-forms-addon-sdk-*.zip` also contains a separate Docker-based Document-of-Record
+  microservices SDK (`forms-native-sdk`, `forms-java-sdk`); it is not used by this project.
+- Forms adds memory use; keep `--memory 4g` per instance where possible.
+
 ## Dispatcher configuration
 
 `dispatcher/src` holds a flexible-mode AEMaaCS dispatcher config (the SDK default, copied from the
@@ -159,7 +186,7 @@ the container applies it the same way the SDK's `docker_run.sh` does, with `AEM_
 
 ## Upgrading to a newer SDK
 
-1. Drop the new `aem-sdk-*.zip` in `sdk/` (old ones may stay).
+1. Drop the new `aem-sdk-*.zip` in `sdk/` (old ones may stay), plus the matching Forms add-on if you use Forms.
 2. `./aemctl build` → new images tagged with the new version (e.g. `aem-sdk-author:2026.11.30000`).
 3. New environments use the new version. Existing environments keep the version they were created
    with (see `./aemctl list`). AEM SDK repositories cannot be upgraded in place; to move an
@@ -174,14 +201,15 @@ the container applies it the same way the SDK's `docker_run.sh` does, with `AEM_
 aemctl                       CLI
 docker/base/Dockerfile       Oracle Linux + Oracle JDK 21 + tools, user aem
 docker/aem/Dockerfile        author/publish image (run mode build arg)
-docker/aem/start.sh          container entrypoint (packages, JVM/debug options)
+docker/aem/start.sh          container entrypoint (packages, Forms ordering, JVM/debug options)
+docker/aem/forms-native.sh   native OS libraries for the AEM Forms add-on
 docker/dispatcher/Dockerfile SDK dispatcher image + SDK helper scripts
 dispatcher/src/              default dispatcher config (flexible mode)
 templates/docker-compose.yml.tmpl
 scripts/setup-host.sh        host prerequisites for Oracle Linux 8+
 scripts/lib/*.sh             common, ports, registry, sdk/build, health checks
 tests/*.bats                 unit tests (bats tests/)
-sdk/  packages/  jdk/        drop folders (contents git-ignored)
+sdk/  packages/  jdk/        drop folders: SDK zip + Forms add-on, packages, Oracle JDK (git-ignored)
 envs/                        generated per environment (git-ignored)
 docs/REFERENCE_NOTES.md      notes on the earlier aem-docker repo
 ```
@@ -193,5 +221,5 @@ shellcheck -x aemctl scripts/*.sh scripts/lib/*.sh docker/aem/start.sh
 bats tests/
 ```
 
-Adobe and Oracle binaries are licensed: `.gitignore` keeps SDK zips, jars, JDK files,
+Adobe and Oracle binaries are licensed: `.gitignore` keeps SDK zips, jars, `.far` files, JDK files,
 `license.properties`, packages and `envs/` out of git.

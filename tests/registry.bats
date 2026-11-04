@@ -191,3 +191,51 @@ _parallel() {
   [ "$(basename "$(jdk_find x64)")" = "jdk-21.0.9_linux-x64_bin.rpm" ]
   [ -z "$(jdk_find aarch64)" ]
 }
+
+# --- AEM Forms add-on selection ----------------------------------------------------
+
+SDK_FULL=2026.10.29251.20261029T165345Z-261000
+
+@test "Forms add-on matching the SDK release is selected" {
+  mkdir -p "$AEMCTL_SDK_DIR"
+  touch "$AEMCTL_SDK_DIR/aem-forms-addon-2026.09.20.00-27000-00-260900.far"
+  touch "$AEMCTL_SDK_DIR/aem-forms-addon-2026.10.26.00-28607-00-261000.far"
+  touch "$AEMCTL_SDK_DIR/aem-forms-addon-2026.11.10.00-29000-00-261100.far"   # newer, other release
+  run forms_select "$SDK_FULL"
+  [ "$status" -eq 0 ]
+  [ "$(basename "$output")" = "aem-forms-addon-2026.10.26.00-28607-00-261000.far" ]
+  [[ "$output" != *warn* ]]
+}
+
+@test "no matching Forms add-on: latest is used with a warning" {
+  mkdir -p "$AEMCTL_SDK_DIR"
+  touch "$AEMCTL_SDK_DIR/aem-forms-addon-2026.08.01.00-26000-00-260800.far"
+  touch "$AEMCTL_SDK_DIR/aem-forms-addon-2026.09.20.00-27000-00-260900.far"
+  run forms_select "$SDK_FULL"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"No AEM Forms add-on matches SDK"* ]]
+  [ "$(basename "$(printf '%s\n' "$output" | tail -n1)")" = "aem-forms-addon-2026.09.20.00-27000-00-260900.far" ]
+}
+
+@test "no Forms add-on: warning, empty result, success" {
+  mkdir -p "$AEMCTL_SDK_DIR"
+  touch "$AEMCTL_SDK_DIR/aem-sdk-$SDK_FULL.zip"
+  run forms_select "$SDK_FULL"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"continuing WITHOUT Forms"* ]]
+  [ -z "$(forms_select "$SDK_FULL" 2>/dev/null)" ]
+}
+
+@test "Forms .far is extracted from the add-on zip" {
+  command -v zip >/dev/null || skip "zip not available"
+  mkdir -p "$AEMCTL_SDK_DIR" "$BATS_TEST_TMPDIR/z"
+  echo far > "$BATS_TEST_TMPDIR/z/aem-forms-addon-2026.10.26.00-28607-00-261000.far"
+  echo other > "$BATS_TEST_TMPDIR/z/aem-forms-addon-sdk-10.0.454.zip"
+  (cd "$BATS_TEST_TMPDIR/z" && zip -q "$AEMCTL_SDK_DIR/aem-forms-addon-sdk-2026.10.26.00-28607-00-261000.zip" ./*)
+  f="$(forms_select "$SDK_FULL" 2>/dev/null)"
+  [ "$f" = "$AEMCTL_BUILD_DIR/forms/aem-forms-addon-2026.10.26.00-28607-00-261000.far" ]
+  [ -f "$f" ]
+  # the Forms add-on zip is never taken for an AEM SDK zip
+  run sdk_select
+  [ "$status" -ne 0 ]
+}

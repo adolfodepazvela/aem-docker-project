@@ -38,6 +38,23 @@ bundles_ok() {
   [ "$#" -ge 5 ] && [ "$1" -gt 0 ] && [ $(( $2 + $3 )) -eq "$1" ]
 }
 
+# Forms add-on bundles = symbolic name contains "forms" (case-insensitive).
+# forms_bundles_problems CONTAINER PORT -> prints "<symbolicName> <state>" for each forms bundle that is
+# not Active/Fragment, or "no-forms-addon" if the add-on's forms foundation bundle is missing.
+forms_bundles_problems() {
+  aem_curl "$1" "$2" /system/console/bundles.json | jq -r '
+    [.data[]? | select(.symbolicName | test("forms"; "i"))] as $f
+    | if ($f | map(select(.symbolicName | test("forms.foundation"; "i"))) | length) == 0
+      then "no-forms-addon"
+      else ($f[] | select(.state != "Active" and .state != "Fragment") | "\(.symbolicName) \(.state)")
+      end' 2>/dev/null || echo "no-forms-addon"
+}
+
+forms_bundle_count() {
+  aem_curl "$1" "$2" /system/console/bundles.json \
+    | jq '[.data[]? | select(.symbolicName | test("forms"; "i"))] | length' 2>/dev/null || echo 0
+}
+
 # Reads META-INF/vault/properties.xml of /packages/<file> inside the container.
 # Prints "group<TAB>name<TAB>version".
 pkg_identity() {
@@ -66,10 +83,10 @@ packages_missing() {
   done
 }
 
-# aem_service_state ENV SERVICE PORT PACKAGES_DIR -> one of:
-#   missing | stopped | starting | login | bundles:<a>/<t> | packages:<missing list> | ready
+# aem_service_state ENV SERVICE PORT PACKAGES_DIR [FORMS=true|false] -> one of:
+#   missing | stopped | starting(http N) | bundles:<a>/<t> | forms-pending:<n> | packages-pending:<list> | ready
 aem_service_state() {
-  local env="$1" svc="$2" port="$3" pkgs="$4" c st code counts miss
+  local env="$1" svc="$2" port="$3" pkgs="$4" forms="${5:-false}" c st code counts miss fp
   c="$(ctr_name "$env" "$svc")"
   st="$(ctr_state "$c")"
   case "$st" in missing) echo missing; return ;; running) ;; *) echo stopped; return ;; esac
@@ -80,6 +97,11 @@ aem_service_state() {
     # shellcheck disable=SC2086
     set -- $counts
     echo "bundles:$(( ${2:-0} + ${3:-0} ))/${1:-?}"; return
+  fi
+  if [ "$forms" = "true" ]; then
+    fp="$(forms_bundles_problems "$c" "$port")"
+    if [ "$fp" = "no-forms-addon" ]; then echo "forms-pending:addon-not-installed"; return; fi
+    if [ -n "$fp" ]; then echo "forms-pending:$(printf '%s\n' "$fp" | wc -l | tr -d ' ')-inactive"; return; fi
   fi
   miss="$(packages_missing "$c" "$port" "$pkgs" | tr '\n' ' ')"
   if [ -n "${miss// /}" ]; then echo "packages-pending:${miss% }"; return; fi
