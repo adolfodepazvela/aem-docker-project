@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+# aemctl - create and manage isolated AEM SDK environments (author + publish + dispatcher) in Docker.
+# Run ./aemctl help for usage.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=scripts/lib/common.sh
+. "$ROOT/scripts/lib/common.sh"
+# shellcheck source=scripts/lib/ports.sh
+. "$ROOT/scripts/lib/ports.sh"
+# shellcheck source=scripts/lib/registry.sh
+. "$ROOT/scripts/lib/registry.sh"
+# shellcheck source=scripts/lib/sdk.sh
+. "$ROOT/scripts/lib/sdk.sh"
+# shellcheck source=scripts/lib/health.sh
+. "$ROOT/scripts/lib/health.sh"
+
+WAIT_TIMEOUT="${AEMCTL_TIMEOUT:-1800}"         # seconds to wait for readiness
+PKG_TIMEOUT="${AEMCTL_PKG_TIMEOUT:-600}"       # extra seconds for packages once bundles are active
+
+usage() {
+  cat <<'EOF'
+aemctl - isolated AEM as a Cloud Service SDK environments in Docker
+
+Usage:
+  ./aemctl build [--sdk <zip>]            build/refresh images from the latest SDK in sdk/
+  ./aemctl create <name> [options]        create, start and wait for a new environment
+        --packages DIR      packages folder for this env (default: ./packages)
+        --no-dispatcher     do not run a dispatcher container
+        --memory SIZE       max JVM heap per AEM instance, e.g. 2g, 4g (default 4g)
+        --base-port PORT    use PORT as author HTTP port instead of the automatic slot
+        --dispatcher-src DIR  dispatcher config folder (default: ./dispatcher/src)
+        --no-debug          disable the JDWP debug ports
+        --no-wait           do not wait for readiness
+  ./aemctl start|stop|restart <name>
+  ./aemctl status [<name>]                health of each service + URLs
+  ./aemctl list                           all environments, ports, state
+  ./aemctl logs <name> [author|publish|dispatcher] [-f]
+  ./aemctl install <name> <package.zip>   upload + install a package on author and publish
+  ./aemctl destroy <name> [--keep-data]   remove containers, network, volumes and slot
+  ./aemctl help
+
+Names: lowercase letters, digits and dashes. Ports for slot N (lowest free slot):
+  author 4502+100N  publish 4503+100N  dispatcher 8080+100N  debug 5005/5006+100N
+Environment variables: AEMCTL_TIMEOUT (default 1800s), AEMCTL_RUNTIME=podman, OL_VERSION=8|9,
+  JDK_VERSION (pin Oracle JDK), AEMCTL_SKIP_DISPATCHER_VALIDATE=1
+EOF
+}
+
+# --- helpers ---------------------------------------------------------------
+need_name() {
+  [ -n "${1:-}" ] || die "Missing environment name. See ./aemctl help"
+  valid_name "$1" || die "Invalid name '$1': use lowercase letters, digits and dashes (max 40, not starting with '-')."
+}
+
+need_env() {
+  need_name "$1"
+  [ -f "$ENVS_DIR/$1/docker-compose.yml" ] || die "Environment '$1' does not exist. See ./aemctl list"
+}
+
+env_get() {  # name key
+  sed -nE "s/^$2=\"?([^\"]*)\"?$/\1/p" "$ENVS_DIR/$1/.env" | tail -n1
+}
+
+# compose wrapper that enables the dispatcher profile when the env has one.
+env_compose() {
+  local name="$1"; shift
+  if [ "$(env_get "$name" DISPATCHER_ENABLED)" = "true" ]; then
+    compose "$name" --profile dispatcher "$@"
+  else
+    compose "$name" "$@"
+  fi
+}
+
+abs_dir() { (cd "$1" 2>/dev/null && pwd -P) || die "Folder not found: $1"; }
+
+fmt_elapsed() { printf '%02d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
+
+# --- build -------------------------------------------------------------------
+cmd_build() {
+  local sdk=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --sdk) sdk="${2:-}"; [ -n "$sdk" ] || die "--sdk needs a zip path"; shift 2 ;;
+      *) die "Unknown option for build: $1" ;;
+    esac
+  done
+  detect_runtime
+  build_images "$sdk"
+}
+
+# --- create ------------------------------------------------------------------
+cmd_create() {
+  local name="${1:-}"; shift || true
+  need_name "$name"
+  local pkgs="$PACKAGES_DIR_DEFAULT" disp=true mem=4g base="" dsrc="$DISPATCHER_SRC_DEFAULT" debug=true wait=true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --packages) pkgs="${2:-}"; shift 2 ;;
+      --no-dispatcher) disp=false; shift ;;
+      --memory) mem="${2:-}"; shift 2 ;;
+      --base-port) base="${2:-}"; shift 2 ;;
+      --dispatcher-src) dsrc="${2:-}"; shift 2 ;;
+      --no-debug) debug=false; shift ;;
+      --no-wait) wait=false; shift ;;
+      *) die "Unknown option for create: $1" ;;
+    esac
+  done
+  echo "$mem" | grep -Eq '^[0-9]+[mMgG]$' || die "--memory must look like 2g, 4096m (got '$mem')"
+  if [ -n "$base" ]; then
+    echo "$base" | grep -Eq '^[0-9]+$' && [ "$base" -ge 1024 ] && [ "$base" -le 60000 ] \
+      || die "--base-port must be a number between 1024 and 60000"
+  fi
+  if registry_has "$name" || [ -e "$ENVS_DIR/$name" ]; then
+    die "Environment '$name' already exists (envs/$name). Nothing changed.
+  Use './aemctl start $name' to start it, or './aemctl destroy $name' first to recreate it."
+  fi
+  pkgs="$(abs_dir "$pkgs")"
+  dsrc="$(abs_dir "$dsrc")"
+
+  detect_runtime
+  if ! load_current; then
+    log "Images not built yet - running build first"
+    build_images ""
+    load_current || die "Build finished but images are missing."
+  fi
+  if [ "$disp" = "true" ] && [ ! -f "$dsrc/conf.dispatcher.d/dispatcher.any" ]; then
+    die "No dispatcher config in $dsrc (expected conf.dispatcher.d/dispatcher.any)."
+  fi
+
+  local alloc rc=0
+  alloc="$(registry_allocate "$name" "$SDK_VERSION" "$base")" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) die "Environment '$name' already exists." ;;
+    *) die "Could not allocate ports for '$name'." ;;
+  esac
+  local slot ap pp dp adp pdp
+  read -r slot ap pp dp adp pdp <<EOF
+$alloc
+EOF
+  log "Allocated slot $slot: author $ap, publish $pp, dispatcher $dp, debug $adp/$pdp"
+
+  local dir="$ENVS_DIR/$name"
+  mkdir -p "$dir"
+  cp "$ROOT/templates/docker-compose.yml.tmpl" "$dir/docker-compose.yml"
+  cat > "$dir/.env" <<EOF
+# Generated by aemctl create on $(date -u +%Y-%m-%dT%H:%M:%SZ) - environment '$name'
+ENV_NAME=$name
+SDK_VERSION=$SDK_VERSION
+SLOT=$slot
+AUTHOR_PORT=$ap
+PUBLISH_PORT=$pp
+DISPATCHER_PORT=$dp
+AUTHOR_DEBUG_PORT=$adp
+PUBLISH_DEBUG_PORT=$pdp
+PACKAGES_DIR=$pkgs
+DISPATCHER_SRC=$dsrc
+DISPATCHER_ENABLED=$disp
+AEM_JVM_OPTS="-Xms1g -Xmx$mem"
+AEM_DEBUG=$debug
+DISP_LOG_LEVEL=warn
+REWRITE_LOG_LEVEL=warn
+# AEM SDK default admin credentials
+AEM_ADMIN_USER=$AEM_ADMIN_USER
+AEM_ADMIN_PASSWORD=$AEM_ADMIN_PASSWORD
+EOF
+  chmod 600 "$dir/.env"
+  registry_set "$name" extra "$(jq -n --arg p "$pkgs" --arg d "$dsrc" --arg m "$mem" --argjson disp "$disp" \
+    '{packages_dir: $p, dispatcher_src: $d, memory: $m, dispatcher: $disp}')"
+
+  log "Starting environment '$name' (project aem-$name)"
+  if ! env_compose "$name" up -d; then
+    die "docker compose up failed for '$name'. Inspect with './aemctl logs $name', clean up with './aemctl destroy $name'."
+  fi
+  if [ "$wait" = "true" ]; then
+    wait_ready "$name" || { print_summary "$name"; die "Environment '$name' did not become ready (see above)."; }
+  fi
+  print_summary "$name"
+}
+
+# --- readiness -----------------------------------------------------------------
+wait_ready() {
+  local name="$1" start now el a p d last="" line disp pkgs bundles_at=""
+  disp="$(env_get "$name" DISPATCHER_ENABLED)"
+  pkgs="$(env_get "$name" PACKAGES_DIR)"
+  start="$(date +%s)"
+  log "Waiting for '$name' to be ready (timeout ${WAIT_TIMEOUT}s; first start usually takes 3-10 min)"
+  while :; do
+    a="$(aem_service_state "$name" author 4502 "$pkgs")"
+    p="$(aem_service_state "$name" publish 4503 "$pkgs")"
+    if [ "$disp" = "true" ]; then d="$(dispatcher_state "$name")"; else d="disabled"; fi
+    now="$(date +%s)"; el=$(( now - start ))
+    line="author: $a | publish: $p | dispatcher: $d"
+    if [ "$line" != "$last" ] || [ $(( el % 60 )) -lt 10 ]; then
+      printf '  [%s] %s\n' "$(fmt_elapsed "$el")" "$line" >&2
+      last="$line"
+    fi
+    case "$a" in missing|stopped) die "author container is $a - see ./aemctl logs $name author" ;; esac
+    case "$p" in missing|stopped) die "publish container is $p - see ./aemctl logs $name publish" ;; esac
+    if [ "$a" = ready ] && [ "$p" = ready ] && { [ "$d" = ready ] || [ "$d" = disabled ]; }; then
+      ok "'$name' is ready after $(fmt_elapsed "$el")"
+      return 0
+    fi
+    # Bundles active but packages still missing -> give packages PKG_TIMEOUT, then report them.
+    case "$a$p" in
+      *packages-pending*)
+        [ -n "$bundles_at" ] || bundles_at="$now"
+        if [ $(( now - bundles_at )) -ge "$PKG_TIMEOUT" ]; then
+          report_packages "$name"
+          return 1
+        fi ;;
+    esac
+    if [ "$el" -ge "$WAIT_TIMEOUT" ]; then
+      warn "Timed out after ${WAIT_TIMEOUT}s. Last state: $line"
+      report_packages "$name" || true
+      return 1
+    fi
+    sleep 10
+  done
+}
+
+report_packages() {
+  local name="$1" pkgs svc port miss bad=0
+  pkgs="$(env_get "$name" PACKAGES_DIR)"
+  for svc in author publish; do
+    [ "$svc" = author ] && port=4502 || port=4503
+    miss="$(packages_missing "$(ctr_name "$name" "$svc")" "$port" "$pkgs" | tr '\n' ' ')"
+    if [ -n "${miss// /}" ]; then
+      warn "$svc: packages NOT installed: $miss"
+      bad=1
+    fi
+  done
+  [ "$bad" -eq 0 ] && ok "all packages from $pkgs installed on author and publish"
+  [ "$bad" -eq 0 ]
+}
+
+print_summary() {
+  local name="$1" disp
+  disp="$(env_get "$name" DISPATCHER_ENABLED)"
+  echo
+  echo "Environment: $name   (SDK $(env_get "$name" SDK_VERSION), slot $(env_get "$name" SLOT))"
+  printf '  %-12s %-32s %s\n' SERVICE URL DEBUG
+  printf '  %-12s %-32s %s\n' author "http://localhost:$(env_get "$name" AUTHOR_PORT)" "localhost:$(env_get "$name" AUTHOR_DEBUG_PORT)"
+  printf '  %-12s %-32s %s\n' publish "http://localhost:$(env_get "$name" PUBLISH_PORT)" "localhost:$(env_get "$name" PUBLISH_DEBUG_PORT)"
+  if [ "$disp" = "true" ]; then
+    printf '  %-12s %-32s %s\n' dispatcher "http://localhost:$(env_get "$name" DISPATCHER_PORT)" "-"
+  else
+    printf '  %-12s %-32s %s\n' dispatcher "(disabled)" "-"
+  fi
+  echo "  Admin login: $(env_get "$name" AEM_ADMIN_USER) / (password in envs/$name/.env, AEM_ADMIN_PASSWORD)"
+  echo "  Packages:    $(env_get "$name" PACKAGES_DIR)"
+  echo
+}
+
+# --- lifecycle -------------------------------------------------------------------
+cmd_start() {
+  need_env "${1:-}"; detect_runtime
+  env_compose "$1" up -d
+  wait_ready "$1" && print_summary "$1"
+}
+
+cmd_stop() {
+  need_env "${1:-}"; detect_runtime
+  env_compose "$1" stop
+  ok "'$1' stopped (data kept in volumes aem-$1-*)"
+}
+
+cmd_restart() {
+  need_env "${1:-}"; detect_runtime
+  env_compose "$1" restart
+  wait_ready "$1" && print_summary "$1"
+}
+
+cmd_status() {
+  detect_runtime
+  local names n svc c st h r pkgs port url
+  if [ -n "${1:-}" ]; then need_env "$1"; names="$1"; else names="$(registry_names)"; fi
+  [ -n "$names" ] || { echo "No environments. Create one with ./aemctl create <name>"; return 0; }
+  for n in $names; do
+    [ -f "$ENVS_DIR/$n/.env" ] || { warn "$n is in the registry but envs/$n is missing"; continue; }
+    pkgs="$(env_get "$n" PACKAGES_DIR)"
+    echo "Environment: $n (SDK $(env_get "$n" SDK_VERSION))"
+    printf '  %-11s %-10s %-10s %-34s %s\n' SERVICE STATE HEALTH URL READINESS
+    for svc in author publish dispatcher; do
+      c="$(ctr_name "$n" "$svc")"
+      st="$(ctr_state "$c")"; h="$(ctr_health "$c")"
+      case "$svc" in
+        author) port=4502; url="http://localhost:$(env_get "$n" AUTHOR_PORT)"; r="$(aem_service_state "$n" author "$port" "$pkgs")" ;;
+        publish) port=4503; url="http://localhost:$(env_get "$n" PUBLISH_PORT)"; r="$(aem_service_state "$n" publish "$port" "$pkgs")" ;;
+        dispatcher)
+          if [ "$(env_get "$n" DISPATCHER_ENABLED)" != "true" ]; then st=disabled; h=-; url=-; r=-
+          else url="http://localhost:$(env_get "$n" DISPATCHER_PORT)"; r="$(dispatcher_state "$n")"; fi ;;
+      esac
+      printf '  %-11s %-10s %-10s %-34s %s\n' "$svc" "$st" "$h" "$url" "$r"
+    done
+    echo
+  done
+}
+
+cmd_list() {
+  local names n st a p d
+  names="$(registry_names)"
+  printf '%-16s %-6s %-7s %-7s %-10s %-11s %-10s %-14s %s\n' NAME SLOT AUTHOR PUBLISH DISPATCHER DEBUG STATE SDK CREATED
+  [ -n "$names" ] || return 0
+  if [ -z "${DOCKER:-}" ]; then detect_runtime; fi
+  for n in $names; do
+    a="$(ctr_state "$(ctr_name "$n" author)")"; p="$(ctr_state "$(ctr_name "$n" publish)")"
+    d="$(ctr_state "$(ctr_name "$n" dispatcher)")"
+    if [ "$a" = running ] && [ "$p" = running ]; then st=running
+    elif [ "$a" = missing ] && [ "$p" = missing ]; then st=absent
+    elif [ "$a" = running ] || [ "$p" = running ]; then st=partial
+    else st=stopped; fi
+    [ "$(registry_get "$n" .extra.dispatcher)" = "false" ] && d="off" || d="$(registry_get "$n" .ports.dispatcher)"
+    printf '%-16s %-6s %-7s %-7s %-10s %-11s %-10s %-14s %s\n' "$n" \
+      "$(registry_get "$n" '.slot // "custom"')" "$(registry_get "$n" .ports.author)" "$(registry_get "$n" .ports.publish)" \
+      "$d" "$(registry_get "$n" .ports.author_debug)/$(registry_get "$n" .ports.publish_debug)" \
+      "$st" "$(registry_get "$n" .sdk_version)" "$(registry_get "$n" .created)"
+  done
+}
+
+cmd_logs() {
+  local name="${1:-}"; shift || true
+  need_env "$name"; detect_runtime
+  local svc="" follow=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      author|publish|dispatcher) svc="$1" ;;
+      -f|--follow) follow="-f" ;;
+      *) die "Unknown logs argument: $1" ;;
+    esac
+    shift
+  done
+  # shellcheck disable=SC2086
+  env_compose "$name" logs --tail 200 $follow $svc
+}
+
+cmd_install() {
+  local name="${1:-}" zip="${2:-}"
+  need_env "$name"; detect_runtime
+  [ -f "$zip" ] || die "Package not found: $zip"
+  local f svc port c out rc=0
+  f="$(basename "$zip")"
+  for svc in author publish; do
+    [ "$svc" = author ] && port=4502 || port=4503
+    c="$(ctr_name "$name" "$svc")"
+    [ "$(ctr_state "$c")" = running ] || die "$svc is not running (./aemctl start $name)"
+    log "Installing $f on $svc"
+    $DOCKER cp "$zip" "$c:/tmp/$f" >/dev/null
+    out="$($DOCKER exec "$c" curl -s --max-time 600 -u "$AEM_ADMIN_USER:$AEM_ADMIN_PASSWORD" \
+            -F "file=@/tmp/$f" -F "name=${f%.zip}" -F force=true -F install=true \
+            "http://localhost:$port/crx/packmgr/service.jsp" || true)"
+    $DOCKER exec "$c" rm -f "/tmp/$f" || true
+    if printf '%s' "$out" | grep -q 'code="200"'; then
+      ok "$f installed on $svc"
+    else
+      warn "Install on $svc failed: $(printf '%s' "$out" | sed -nE 's/.*<status code="([0-9]+)">([^<]*)<.*/\1 \2/p' | head -n1)"
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+
+cmd_destroy() {
+  local name="${1:-}"; shift || true
+  need_name "$name"
+  local keep=false
+  while [ $# -gt 0 ]; do
+    case "$1" in --keep-data) keep=true ;; *) die "Unknown option for destroy: $1" ;; esac
+    shift
+  done
+  if [ ! -f "$ENVS_DIR/$name/docker-compose.yml" ] && ! registry_has "$name"; then
+    die "Environment '$name' does not exist."
+  fi
+  detect_runtime
+  if [ -f "$ENVS_DIR/$name/docker-compose.yml" ]; then
+    if [ "$keep" = true ]; then
+      compose "$name" --profile dispatcher down --remove-orphans
+    else
+      compose "$name" --profile dispatcher down --remove-orphans --volumes
+    fi
+  fi
+  rm -rf "${ENVS_DIR:?}/$name"
+  registry_free "$name"
+  if [ "$keep" = true ]; then
+    ok "'$name' destroyed; data kept in volumes aem-$name-* (a new '$name' will reuse them)"
+  else
+    ok "'$name' destroyed (containers, network and volumes removed; slot freed)"
+  fi
+}
+
+# --- main --------------------------------------------------------------------------
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    build) cmd_build "$@" ;;
+    create) cmd_create "$@" ;;
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    restart) cmd_restart "$@" ;;
+    status) cmd_status "$@" ;;
+    list|ls) cmd_list "$@" ;;
+    logs) cmd_logs "$@" ;;
+    install) cmd_install "$@" ;;
+    destroy|rm) cmd_destroy "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; die "Unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"

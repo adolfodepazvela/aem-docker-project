@@ -1,0 +1,27 @@
+# --- Licensed binaries: never commit (Adobe / Oracle) ---
+sdk/*
+!sdk/.gitkeep
+packages/*
+!packages/.gitkeep
+*.jar
+*.far
+*.rpm
+jdk-*.tar.gz
+jdk-*_bin.*
+jdk/*
+!jdk/.gitkeep
+license.properties
+crx-quickstart/
+
+# --- Generated ---
+envs/
+.build/
+.env
+*.env
+!templates/*.env.tmpl
+
+# --- OS / editor ---
+.DS_Store
+*.swp
+.idea/
+.vscode/
