@@ -338,6 +338,8 @@ validate_dispatcher() {
   fi
   log "Validating dispatcher config $src with the SDK validate.sh"
   out="$BUILD_DIR/validate-dispatcher.log"
+  # Point bin/validator at the binary for the OS running this build (host or UI container).
+  _link_validator "$dir/dispatcher-tools/bin"
   # validate.sh writes a ./cache folder, so run it from the build dir.
   if (cd "$dir" && PATH="$PATH" ./dispatcher-tools/bin/validate.sh "$src") >"$out" 2>&1; then
     ok "dispatcher config is valid (log: $out)"

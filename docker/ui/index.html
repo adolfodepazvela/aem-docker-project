@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AEM SDK Environments</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #e1e5ec;
+  --accent: #2f5bd3; --accent-text: #ffffff; --ok: #1f7a4a; --ok-bg: #e3f4ea;
+  --warn: #8a5a00; --warn-bg: #fdf1d8; --bad: #b3261e; --bad-bg: #fbe5e3; --idle: #5d6677; --idle-bg: #eceff4;
+  --code-bg: #10141c; --code-text: #d6dbe5; --shadow: 0 1px 2px rgba(16,20,28,.06), 0 4px 16px rgba(16,20,28,.04);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1218; --panel: #171b23; --text: #e4e8ef; --muted: #9aa3b2; --line: #272d38;
+    --accent: #6d8ff0; --accent-text: #0f1218; --ok: #6fd39a; --ok-bg: #173325;
+    --warn: #f0c56a; --warn-bg: #3a2e14; --bad: #ff8a80; --bad-bg: #3d1c1a; --idle: #9aa3b2; --idle-bg: #222834;
+    --code-bg: #0a0d12; --code-text: #d6dbe5; --shadow: none;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1218; --panel: #171b23; --text: #e4e8ef; --muted: #9aa3b2; --line: #272d38;
+  --accent: #6d8ff0; --accent-text: #0f1218; --ok: #6fd39a; --ok-bg: #173325;
+  --warn: #f0c56a; --warn-bg: #3a2e14; --bad: #ff8a80; --bad-bg: #3d1c1a; --idle: #9aa3b2; --idle-bg: #222834;
+  --code-bg: #0a0d12; --code-text: #d6dbe5; --shadow: none;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+  padding: 16px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
+h1 { font-size: 18px; margin: 0; font-weight: 650; }
+.sub { color: var(--muted); font-size: 13px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.chip { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--idle-bg); color: var(--muted); }
+main { padding: 20px 24px 40px; max-width: 1400px; margin: 0 auto; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 16px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 12px; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.card-head h2 { font-size: 16px; margin: 0; font-weight: 650; }
+.meta { color: var(--muted); font-size: 12px; }
+table.svc { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.svc td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: middle; }
+table.svc td:first-child { width: 90px; font-weight: 550; }
+.badge { display: inline-block; font-size: 12px; font-weight: 550; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.b-ok { color: var(--ok); background: var(--ok-bg); }
+.b-warn { color: var(--warn); background: var(--warn-bg); }
+.b-bad { color: var(--bad); background: var(--bad-bg); }
+.b-idle { color: var(--idle); background: var(--idle-bg); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; }
+button { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--text); cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--muted); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+button.danger { color: var(--bad); }
+button.danger.solid { background: var(--bad); border-color: var(--bad); color: #fff; }
+.busy { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--warn); }
+.spin { width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
+  animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.empty { text-align: center; padding: 60px 20px; color: var(--muted); background: var(--panel);
+  border: 1px dashed var(--line); border-radius: 10px; }
+section.activity { margin-top: 28px; }
+section.activity h3 { font-size: 14px; margin: 0 0 8px; }
+.jobs { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.job { display: flex; gap: 12px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--line); font-size: 13px; cursor: pointer; }
+.job:first-child { border-top: 0; }
+.job:hover { background: var(--bg); }
+.job code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+dialog { border: 1px solid var(--line); border-radius: 12px; padding: 0; background: var(--panel); color: var(--text);
+  width: min(920px, calc(100vw - 32px)); max-height: calc(100vh - 48px); }
+dialog.narrow { width: min(480px, calc(100vw - 32px)); }
+dialog::backdrop { background: rgba(10, 13, 18, .55); }
+.dlg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 18px; border-bottom: 1px solid var(--line); }
+.dlg-head h3 { margin: 0; font-size: 15px; }
+.dlg-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+.dlg-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--line); }
+pre.out { margin: 0; background: var(--code-bg); color: var(--code-text); padding: 12px; border-radius: 8px;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; height: min(60vh, 560px); overflow: auto; white-space: pre-wrap; word-break: break-all; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 550; }
+label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 450; }
+input[type=text], input[type=number], select { font: inherit; padding: 7px 9px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.hint { color: var(--muted); font-size: 12px; font-weight: 400; }
+.err { color: var(--bad); font-size: 13px; min-height: 1em; }
+.tabs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.tabs button.on { border-color: var(--accent); color: var(--accent); }
+.toast { position: fixed; bottom: 16px; right: 16px; background: var(--text); color: var(--bg); padding: 10px 14px;
+  border-radius: 8px; font-size: 13px; max-width: 420px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+.toast.show { opacity: 1; }
+@media (max-width: 600px) {
+  header, main { padding-left: 16px; padding-right: 16px; }
+  .grid { grid-template-columns: 1fr; }
+  .row { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>AEM SDK Environments</h1>
+    <div class="chips" id="info"><span class="chip">loading…</span></div>
+  </div>
+  <div class="actions">
+    <button id="btn-theme" title="Toggle theme">◐</button>
+    <button id="btn-build">Build images</button>
+    <button id="btn-new" class="primary">New environment</button>
+  </div>
+</header>
+
+<main>
+  <div id="envs" class="grid"></div>
+  <section class="activity">
+    <h3>Activity</h3>
+    <div id="jobs" class="jobs"><div class="job"><span class="sub">No jobs yet.</span></div></div>
+  </section>
+</main>
+
+<!-- Create -->
+<dialog id="dlg-create" class="narrow">
+  <form method="dialog" id="form-create">
+    <div class="dlg-head"><h3>New environment</h3></div>
+    <div class="dlg-body">
+      <label>Name <input type="text" name="name" required pattern="[a-z0-9][a-z0-9-]{0,39}" placeholder="dev" autocomplete="off">
+        <span class="hint">Lowercase letters, digits and dashes. Ports are assigned automatically.</span></label>
+      <div class="row">
+        <label>Max heap per instance
+          <select name="memory"><option>2g</option><option>3g</option><option selected>4g</option><option>6g</option><option>8g</option></select></label>
+        <label>Base port <input type="number" name="base_port" min="1024" max="60000" placeholder="auto"></label>
+      </div>
+      <label>Packages folder <select name="packages" id="pkg-dirs"></select>
+        <span class="hint" id="pkg-hint">Every .zip is installed on Author and Publish, in file-name order.</span></label>
+      <label class="check"><input type="checkbox" name="forms" checked> AEM Forms add-on</label>
+      <label class="check"><input type="checkbox" name="dispatcher" checked> Dispatcher</label>
+      <label class="check"><input type="checkbox" name="debug" checked> Java debug ports</label>
+      <div class="err" id="create-err"></div>
+    </div>
+    <div class="dlg-foot">
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button value="ok" class="primary" id="create-ok">Create</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Build -->
+<dialog id="dlg-build" class="narrow">
+  <form method="dialog">
+    <div class="dlg-head"><h3>Build images</h3></div>
+    <div class="dlg-body">
+      <p class="sub" style="margin:0">Builds the author, publish and dispatcher images from the highest AEM SDK in
+        <code>sdk/</code>. Existing environments keep running on their images.</p>
+      <label class="check"><input type="checkbox" id="build-forms" checked> Include the AEM Forms add-on images</label>
+    </div>
+    <div class="dlg-foot"><button value="cancel">Cancel</button><button value="ok" class="primary">Build</button></div>
+  </form>
+</dialog>
+
+<!-- Destroy -->
+<dialog id="dlg-destroy" class="narrow">
+  <form method="dialog" id="form-destroy">
+    <div class="dlg-head"><h3>Destroy <span id="destroy-name"></span></h3></div>
+    <div class="dlg-body">
+      <p style="margin:0">This removes the containers and network and frees the port slot.
+        Unless you keep the data, the repositories (all content) are <strong>deleted</strong>.</p>
+      <label class="check"><input type="checkbox" id="destroy-keep"> Keep data volumes</label>
+      <label>Type the environment name to confirm <input type="text" id="destroy-confirm" autocomplete="off"></label>
+    </div>
+    <div class="dlg-foot"><button value="cancel">Cancel</button><button value="ok" class="danger solid" id="destroy-ok" disabled>Destroy</button></div>
+  </form>
+</dialog>
+
+<!-- Install -->
+<dialog id="dlg-install" class="narrow">
+  <form method="dialog" id="form-install">
+    <div class="dlg-head"><h3>Install package on <span id="install-name"></span></h3></div>
+    <div class="dlg-body">
+      <label>Content package (.zip) <input type="file" id="install-file" accept=".zip" required></label>
+      <span class="hint">Uploaded and installed through Package Manager on Author and Publish.</span>
+      <div class="err" id="install-err"></div>
+    </div>
+    <div class="dlg-foot"><button value="cancel" formnovalidate>Cancel</button><button value="ok" class="primary" id="install-ok">Install</button></div>
+  </form>
+</dialog>
+
+<!-- Job output -->
+<dialog id="dlg-job">
+  <div class="dlg-head"><h3 id="job-title">Job</h3><span id="job-state"></span></div>
+  <div class="dlg-body"><pre class="out" id="job-out"></pre></div>
+  <div class="dlg-foot"><button id="job-close">Close</button></div>
+</dialog>
+
+<!-- Logs -->
+<dialog id="dlg-logs">
+  <div class="dlg-head"><h3>Logs · <span id="logs-name"></span></h3>
+    <div class="tabs" id="logs-tabs">
+      <button data-svc="author" class="on">Author</button><button data-svc="publish">Publish</button><button data-svc="dispatcher">Dispatcher</button>
+      <label class="check" style="font-size:12px"><input type="checkbox" id="logs-auto" checked> auto-refresh</label>
+    </div>
+  </div>
+  <div class="dlg-body"><pre class="out" id="logs-out">loading…</pre></div>
+  <div class="dlg-foot"><button id="logs-close">Close</button></div>
+</dialog>
+
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const host = location.hostname;
+const state = { envs: [], status: {}, info: null, jobs: [] };
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 4000); }
+
+async function api(path, opts = {}) {
+  const o = { ...opts, headers: { "X-Requested-With": "aemctl-ui", ...(opts.headers || {}) } };
+  if (o.json !== undefined) { o.body = JSON.stringify(o.json); o.headers["Content-Type"] = "application/json"; delete o.json; }
+  const r = await fetch(path, o);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+// ---------- theme
+(function theme() {
+  try { const t = localStorage.getItem("aemctl-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  $("#btn-theme").onclick = () => {
+    const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+    const cur = document.documentElement.dataset.theme || (dark ? "dark" : "light");
+    const next = cur === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("aemctl-theme", next); } catch (e) {}
+  };
+})();
+
+// ---------- badges
+function badge(text, kind) { return `<span class="badge b-${kind}">${esc(text)}</span>`; }
+function readinessBadge(r) {
+  if (!r) return badge("…", "idle");
+  if (r === "ready") return badge("ready", "ok");
+  if (r === "-" ) return badge("—", "idle");
+  if (r === "stopped" || r === "exited" || r === "created") return badge("stopped", "idle");
+  if (r === "missing") return badge("no container", "idle");
+  if (r === "restarting") return badge("restarting", "warn");
+  if (r.startsWith("packages-pending") || r.startsWith("forms-pending") || r.startsWith("bundles") || r.startsWith("starting"))
+    return `<span class="badge b-warn" title="${esc(r)}">${esc(r.replace(/:.*/, "").replace("-pending", " pending"))}</span>`;
+  return badge(r, "bad");
+}
+function envBadge(s) {
+  return { running: badge("running", "ok"), stopped: badge("stopped", "idle"), partial: badge("partial", "warn"),
+           absent: badge("no containers", "bad") }[s] || badge(s, "idle");
+}
+
+// ---------- render
+function renderInfo() {
+  const i = state.info;
+  if (!i) return;
+  const chips = i.images_built
+    ? [`SDK ${i.sdk_version}`, i.forms_version ? `Forms ${i.forms_version}` : "no Forms images", `Oracle JDK ${i.jdk_version}`, `Dispatcher ${i.dispatcher_tools_version}`]
+    : ["Images not built yet"];
+  $("#info").innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join("");
+}
+
+function svcRow(env, svc, label, port, st) {
+  const s = (st && st.services || []).find(x => x.service === svc);
+  const disabled = svc === "dispatcher" && env.extra && env.extra.dispatcher === false;
+  if (disabled) return `<tr><td>${label}</td><td class="meta" colspan="2">disabled</td></tr>`;
+  const container = (env.containers || {})[svc] || "?";
+  const path = svc === "dispatcher" ? "/" : "/aem/start.html";
+  const link = container === "running" ? `<a href="http://${host}:${port}${path}" target="_blank" rel="noopener">${esc(host)}:${port}</a>` : `<span class="meta">${esc(host)}:${port}</span>`;
+  const r = container === "running" ? (s ? s.readiness : null) : container;
+  return `<tr><td>${label}</td><td>${link}</td><td style="text-align:right">${readinessBadge(r)}</td></tr>`;
+}
+
+function renderEnvs() {
+  const el = $("#envs");
+  if (!state.envs.length) {
+    el.className = "";
+    el.innerHTML = `<div class="empty"><p><strong>No environments yet.</strong></p><p>Create one to get an Author, Publish and Dispatcher with automatic ports.</p>
+      <button class="primary" onclick="openCreate()">New environment</button></div>`;
+    return;
+  }
+  el.className = "grid";
+  el.innerHTML = state.envs.map(e => {
+    const st = state.status[e.name];
+    const p = e.ports || {};
+    const forms = e.extra && e.extra.forms ? `Forms ${esc(e.extra.forms_version || "")}` : "no Forms";
+    const busy = e.job
+      ? `<div class="busy"><span class="spin"></span> working… <a href="#" onclick="showJob('${e.job}');return false">show output</a></div>` : "";
+    const running = e.state === "running" || e.state === "partial";
+    const dis = e.job ? "disabled" : "";
+    return `<article class="card">
+      <div class="card-head"><h2>${esc(e.name)}</h2>${envBadge(e.state)}</div>
+      <div class="meta">SDK ${esc(e.sdk_version)} · ${forms} · slot ${e.slot ?? "custom"} · heap ${esc((e.extra || {}).memory || "?")} · debug ${p.author_debug}/${p.publish_debug}</div>
+      <table class="svc">
+        ${svcRow(e, "author", "Author", p.author, st)}
+        ${svcRow(e, "publish", "Publish", p.publish, st)}
+        ${svcRow(e, "dispatcher", "Dispatcher", p.dispatcher, st)}
+      </table>
+      ${busy}
+      <div class="actions">
+        ${running ? `<button ${dis} onclick="act('${e.name}','stop')">Stop</button><button ${dis} onclick="act('${e.name}','restart')">Restart</button>`
+                  : `<button ${dis} class="primary" onclick="act('${e.name}','start')">Start</button>`}
+        <button onclick="openLogs('${e.name}')">Logs</button>
+        <button ${dis || (running ? "" : "disabled")} onclick="openInstall('${e.name}')">Install package</button>
+        <button ${dis} class="danger" onclick="openDestroy('${e.name}')">Destroy</button>
+      </div>
+    </article>`;
+  }).join("");
+}
+
+function renderJobs() {
+  const el = $("#jobs");
+  if (!state.jobs.length) { el.innerHTML = `<div class="job"><span class="sub">No jobs yet.</span></div>`; return; }
+  el.innerHTML = state.jobs.slice(0, 12).map(j => {
+    const k = j.status === "ok" ? "ok" : j.status === "failed" ? "bad" : "warn";
+    const when = new Date(j.started * 1000).toLocaleTimeString();
+    return `<div class="job" onclick="showJob('${j.id}')">${badge(j.status, k)}<code>${esc(j.command)}</code><span class="meta">${when}</span></div>`;
+  }).join("");
+}
+
+// ---------- polling
+async function refreshEnvs() {
+  try { state.envs = await api("/api/envs"); renderEnvs(); } catch (e) { toast("Could not load environments: " + e.message); }
+}
+async function refreshJobs() { try { state.jobs = await api("/api/jobs"); renderJobs(); } catch (e) {} }
+async function refreshInfo() { try { state.info = await api("/api/info"); renderInfo(); } catch (e) {} }
+async function refreshStatus() {
+  for (const e of state.envs) {
+    if (e.state !== "running" && e.state !== "partial") { delete state.status[e.name]; continue; }
+    try { state.status[e.name] = await api(`/api/envs/${e.name}/status`); } catch (err) {}
+  }
+  renderEnvs();
+}
+async function loop() {
+  await refreshEnvs(); await refreshJobs();
+  setTimeout(loop, 5000);
+}
+async function statusLoop() { await refreshStatus(); setTimeout(statusLoop, 15000); }
+
+// ---------- jobs
+let jobTimer = null;
+async function showJob(id) {
+  const dlg = $("#dlg-job"), out = $("#job-out");
+  out.textContent = ""; let since = 0;
+  clearTimeout(jobTimer);
+  if (!dlg.open) dlg.showModal();
+  const tick = async () => {
+    try {
+      const j = await api(`/api/jobs/${id}?since=${since}`);
+      $("#job-title").textContent = j.command;
+      const k = j.status === "ok" ? "ok" : j.status === "failed" ? "bad" : "warn";
+      $("#job-state").innerHTML = badge(j.status === "running" ? "running…" : j.status, k);
+      if (j.lines.length) {
+        const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 30;
+        out.textContent += j.lines.join("\n") + "\n";
+        if (atBottom) out.scrollTop = out.scrollHeight;
+      }
+      since = j.next;
+      if (j.status === "running" && dlg.open) jobTimer = setTimeout(tick, 1500);
+      else { refreshEnvs(); refreshJobs(); refreshStatus(); refreshInfo(); }
+    } catch (e) { out.textContent += "\n" + e.message; }
+  };
+  tick();
+}
+$("#job-close").onclick = () => { clearTimeout(jobTimer); $("#dlg-job").close(); };
+
+async function act(name, action) {
+  try { const j = await api(`/api/envs/${name}/${action}`, { method: "POST", json: {} }); refreshEnvs(); refreshJobs(); showJob(j.id); }
+  catch (e) { toast(e.message); }
+}
+
+// ---------- create
+async function openCreate() {
+  const f = $("#form-create"); f.reset(); $("#create-err").textContent = "";
+  try {
+    const dirs = await api("/api/packages-dirs");
+    $("#pkg-dirs").innerHTML = dirs.map(d => `<option value="${esc(d.path)}">${esc(d.path)}/ (${d.zips.length} zip${d.zips.length === 1 ? "" : "s"})</option>`).join("");
+  } catch (e) { $("#pkg-dirs").innerHTML = `<option value="packages">packages/</option>`; }
+  const noForms = state.info && !state.info.forms_version;
+  f.forms.checked = !noForms; f.forms.disabled = !!noForms;
+  $("#dlg-create").showModal(); f.name.focus();
+}
+$("#btn-new").onclick = openCreate;
+$("#form-create").addEventListener("submit", async ev => {
+  if (ev.submitter && ev.submitter.value !== "ok") return;
+  ev.preventDefault();
+  const f = ev.target;
+  const body = { name: f.name.value.trim(), memory: f.memory.value, packages: f.packages.value,
+                 forms: f.forms.checked, dispatcher: f.dispatcher.checked, debug: f.debug.checked };
+  if (f.base_port.value) body.base_port = f.base_port.value;
+  try {
+    const j = await api("/api/envs", { method: "POST", json: body });
+    $("#dlg-create").close(); refreshEnvs(); refreshJobs(); showJob(j.id);
+  } catch (e) { $("#create-err").textContent = e.message; }
+});
+
+// ---------- build
+$("#btn-build").onclick = () => $("#dlg-build").showModal();
+$("#dlg-build").addEventListener("close", async () => {
+  if ($("#dlg-build").returnValue !== "ok") return;
+  try { const j = await api("/api/build", { method: "POST", json: { forms: $("#build-forms").checked } }); refreshJobs(); showJob(j.id); }
+  catch (e) { toast(e.message); }
+});
+
+// ---------- destroy
+let destroyTarget = null;
+function openDestroy(name) {
+  destroyTarget = name; $("#destroy-name").textContent = name;
+  $("#destroy-confirm").value = ""; $("#destroy-keep").checked = false; $("#destroy-ok").disabled = true;
+  $("#dlg-destroy").showModal();
+}
+$("#destroy-confirm").oninput = e => { $("#destroy-ok").disabled = e.target.value !== destroyTarget; };
+$("#dlg-destroy").addEventListener("close", async () => {
+  if ($("#dlg-destroy").returnValue !== "ok" || $("#destroy-confirm").value !== destroyTarget) return;
+  try {
+    const j = await api(`/api/envs/${destroyTarget}/destroy`, { method: "POST", json: { keep_data: $("#destroy-keep").checked } });
+    refreshEnvs(); refreshJobs(); showJob(j.id);
+  } catch (e) { toast(e.message); }
+});
+
+// ---------- install
+let installTarget = null;
+function openInstall(name) {
+  installTarget = name; $("#install-name").textContent = name; $("#install-file").value = ""; $("#install-err").textContent = "";
+  $("#dlg-install").showModal();
+}
+$("#form-install").addEventListener("submit", async ev => {
+  if (ev.submitter && ev.submitter.value !== "ok") return;
+  ev.preventDefault();
+  const file = $("#install-file").files[0];
+  if (!file) return;
+  $("#install-ok").disabled = true; $("#install-err").textContent = "Uploading…";
+  try {
+    const j = await api(`/api/envs/${installTarget}/install?filename=${encodeURIComponent(file.name)}`,
+      { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } });
+    $("#dlg-install").close(); refreshEnvs(); refreshJobs(); showJob(j.id);
+  } catch (e) { $("#install-err").textContent = e.message; }
+  finally { $("#install-ok").disabled = false; }
+});
+
+// ---------- logs
+let logsTarget = null, logsSvc = "author", logsTimer = null;
+async function loadLogs() {
+  clearTimeout(logsTimer);
+  const out = $("#logs-out");
+  try {
+    const r = await api(`/api/envs/${logsTarget}/logs?service=${logsSvc}&tail=400`);
+    const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 30 || out.textContent === "loading…";
+    out.textContent = r.text || "(no output)";
+    if (atBottom) out.scrollTop = out.scrollHeight;
+  } catch (e) { out.textContent = e.message; }
+  if ($("#dlg-logs").open && $("#logs-auto").checked) logsTimer = setTimeout(loadLogs, 4000);
+}
+function openLogs(name) {
+  logsTarget = name; $("#logs-name").textContent = name; $("#logs-out").textContent = "loading…";
+  $("#dlg-logs").showModal(); loadLogs();
+}
+$("#logs-tabs").onclick = e => {
+  const b = e.target.closest("button[data-svc]"); if (!b) return;
+  logsSvc = b.dataset.svc;
+  document.querySelectorAll("#logs-tabs button").forEach(x => x.classList.toggle("on", x === b));
+  $("#logs-out").textContent = "loading…"; loadLogs();
+};
+$("#logs-auto").onchange = () => { if ($("#logs-auto").checked) loadLogs(); else clearTimeout(logsTimer); };
+$("#logs-close").onclick = () => { clearTimeout(logsTimer); $("#dlg-logs").close(); };
+
+// ---------- start
+refreshInfo();
+// First env list, then readiness right away (so the page does not show "…" for 15 s).
+refreshEnvs().then(() => { refreshJobs(); statusLoop(); setTimeout(loop, 5000); });
+</script>
+</body>
+</html>

@@ -8,7 +8,7 @@ automatically assigned ports, so several environments can run side by side.
 - Images: `oraclelinux:8` + **Oracle JDK 21**, latest AEM SDK found in `sdk/`
 - Dispatcher: the AEMaaCS dispatcher image from the same SDK's dispatcher tools
 - Optional **AEM Forms add-on** (`.far`) on Author and Publish, matched to the SDK version
-- One CLI: `./aemctl`
+- One CLI: `./aemctl`, plus a web UI: `./aemctl ui`
 
 ## Prerequisites
 
@@ -68,8 +68,10 @@ Then open <http://localhost:4502> (admin / admin).
 ./aemctl start|stop|restart <name>
 ./aemctl status [<name>]                health of each service + URLs
 ./aemctl list                           all environments, ports, state
-./aemctl logs <name> [author|publish|dispatcher] [-f]
+./aemctl logs <name> [author|publish|dispatcher] [-f] [--tail N]
 ./aemctl install <name> <package.zip>   push a package to a running env (author+publish)
+./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]
+./aemctl list --json | status <name> --json | info   machine-readable output
 ./aemctl destroy <name> [--keep-data]
 ./aemctl help
 ```
@@ -93,6 +95,36 @@ Then open <http://localhost:4502> (admin / admin).
 | `AEMCTL_RUNTIME` | `docker` | `podman` to try Podman |
 | `AEMCTL_SKIP_DISPATCHER_VALIDATE` | `0` | `1` skips `validate.sh` during build |
 | `AEMCTL_REBUILD` | `0` | `1` rebuilds the base image too |
+
+## Web UI
+
+```bash
+./aemctl ui            # http://127.0.0.1:9000
+./aemctl ui stop
+```
+
+A browser dashboard for the same operations as the CLI: every environment with its state, ports
+(links to Author, Publish, Dispatcher), Forms and per-service readiness (auto-refresh); **create**
+(name, heap, packages folder, Forms, dispatcher, debug, base port), **start / stop / restart**,
+**logs** (author / publish / dispatcher, auto-refresh), **install package** (upload a zip),
+**destroy** (type the name to confirm, optional keep-data) and **build images**. Each action runs
+`./aemctl` as a background job; its output streams live and recent jobs are listed under *Activity*.
+
+How it runs: a small container `aem-sdk-ui` (Docker CLI + Python standard library server,
+`docker/ui/`) with the Docker socket and this repo mounted at the same path. On Linux it uses host
+networking (so port allocation sees host ports) and runs as your user. No extra host software needed.
+
+- **No login.** By default it listens on `127.0.0.1` only. `--listen 0.0.0.0` exposes it to the
+  network: anyone who can reach the port can control Docker on the host, so only do that on a
+  trusted network (with a firewall rule). Over SSH use a tunnel instead:
+  `ssh -L 9000:127.0.0.1:9000 user@server`.
+- Basic browser protections: POSTs need an `X-Requested-With` header (blocks cross-site forms), and on
+  `127.0.0.1` requests with a foreign `Host` header are refused (DNS rebinding).
+- Packages folders offered in *New environment* are `packages/` and its sub-folders (e.g.
+  `packages/project-a/`). For folders outside the repo used by CLI-created environments, start the UI
+  with `AEMCTL_UI_MOUNTS="/path/one /path/two" ./aemctl ui`.
+- `./aemctl ui restart` rebuilds the small UI image; the server code is read from the repo, so
+  `git pull` + `./aemctl ui restart` updates it.
 
 ## Ports
 
@@ -204,6 +236,7 @@ docker/aem/Dockerfile        author/publish image (run mode build arg)
 docker/aem/start.sh          container entrypoint (packages, Forms ordering, JVM/debug options)
 docker/aem/forms-native.sh   native OS libraries for the AEM Forms add-on
 docker/dispatcher/Dockerfile SDK dispatcher image + SDK helper scripts
+docker/ui/                   web UI: Dockerfile, server.py (stdlib), index.html
 dispatcher/src/              default dispatcher config (flexible mode)
 templates/docker-compose.yml.tmpl
 scripts/setup-host.sh        host prerequisites for Oracle Linux 8+

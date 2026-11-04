@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""aemctl web UI: a small HTTP server that drives ./aemctl.
+
+Every action runs the aemctl CLI (same code path as the terminal), as a background
+"job" whose output the browser polls. Python standard library only.
+
+Env:
+  AEMCTL_ROOT      repo root (contains ./aemctl)
+  UI_LISTEN        bind address (default 127.0.0.1)
+  UI_PORT          port (default 9000)
+  UI_PUBLIC_HOSTS  extra Host header names accepted when bound to loopback (comma separated)
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+ROOT = os.path.realpath(os.environ.get("AEMCTL_ROOT", os.path.join(os.path.dirname(__file__), "..", "..")))
+AEMCTL = os.path.join(ROOT, "aemctl")
+STATIC = os.path.dirname(os.path.realpath(__file__))
+LISTEN = os.environ.get("UI_LISTEN", "127.0.0.1")
+PORT = int(os.environ.get("UI_PORT", "9000"))
+UPLOADS = os.path.join(ROOT, ".build", "uploads")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+MEM_RE = re.compile(r"^[0-9]+[mMgG]$")
+SERVICES = ("author", "publish", "dispatcher")
+MAX_UPLOAD = 2 * 1024 * 1024 * 1024  # 2 GB
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+# Host-header check (DNS-rebinding guard) when the UI is only meant for this machine.
+LOOPBACK = os.environ.get("UI_HOST_CHECK", "1" if LISTEN in ("127.0.0.1", "localhost", "::1") else "0") == "1"
+ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"} | {
+    h.strip() for h in os.environ.get("UI_PUBLIC_HOSTS", "").split(",") if h.strip()}
+
+
+# --------------------------------------------------------------------------- jobs
+class Job:
+    def __init__(self, kind, env, args, cleanup=None):
+        self.id = uuid.uuid4().hex[:12]
+        self.kind, self.env, self.args = kind, env, args
+        self.lines, self.status, self.code = [], "running", None
+        self.started, self.ended = time.time(), None
+        self.cleanup = cleanup
+
+    def to_json(self, since=0):
+        return {"id": self.id, "kind": self.kind, "env": self.env, "status": self.status,
+                "code": self.code, "started": self.started, "ended": self.ended,
+                "command": "./aemctl " + " ".join(self.args),
+                "lines": self.lines[since:], "next": len(self.lines)}
+
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+
+def running_jobs():
+    return [j for j in JOBS.values() if j.status == "running"]
+
+
+def start_job(kind, env, args, cleanup=None):
+    """Start ./aemctl <args> in the background. One job per environment; build is exclusive."""
+    with JOBS_LOCK:
+        busy = running_jobs()
+        if any(j.kind == "build" for j in busy):
+            raise Conflict("An image build is running; wait for it to finish.")
+        if kind == "build" and busy:
+            raise Conflict("Other jobs are running; wait for them before building.")
+        if env and any(j.env == env for j in busy):
+            raise Conflict(f"'{env}' already has a running job.")
+        job = Job(kind, env, args, cleanup)
+        JOBS[job.id] = job
+        # keep the last 50 jobs
+        for old in sorted(JOBS.values(), key=lambda j: j.started)[:-50]:
+            if old.status != "running":
+                JOBS.pop(old.id, None)
+    threading.Thread(target=_run, args=(job,), daemon=True).start()
+    return job
+
+
+def _run(job):
+    env = dict(os.environ, TERM="dumb")
+    try:
+        proc = subprocess.Popen([AEMCTL] + job.args, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, bufsize=1)
+        for line in proc.stdout:
+            job.lines.append(ANSI.sub("", line.rstrip("\n")))
+        job.code = proc.wait()
+        job.status = "ok" if job.code == 0 else "failed"
+    except Exception as e:  # noqa: BLE001 - report anything to the user
+        job.lines.append(f"error: {e}")
+        job.status, job.code = "failed", -1
+    finally:
+        job.ended = time.time()
+        if job.cleanup:
+            job.cleanup()
+
+
+def aemctl_json(*args, timeout=120):
+    out = subprocess.run([AEMCTL, *args], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+    if out.returncode != 0:
+        raise Failed(ANSI.sub("", (out.stderr or out.stdout).strip()) or "aemctl failed")
+    return json.loads(out.stdout or "null")
+
+
+class Conflict(Exception):
+    pass
+
+
+class Failed(Exception):
+    pass
+
+
+class BadRequest(Exception):
+    pass
+
+
+def packages_dirs():
+    """Folders the UI may offer as --packages: packages/ and its sub-folders."""
+    base = os.path.join(ROOT, "packages")
+    dirs = []
+    for d, subdirs, files in os.walk(base):
+        subdirs[:] = sorted(s for s in subdirs if not s.startswith("."))
+        rel = os.path.relpath(d, ROOT)
+        dirs.append({"path": rel, "zips": sorted(f for f in files if f.endswith(".zip"))})
+        if d.count(os.sep) - base.count(os.sep) >= 2:
+            subdirs[:] = []
+    return dirs
+
+
+def safe_repo_dir(rel):
+    path = os.path.realpath(os.path.join(ROOT, rel))
+    if not (path == ROOT or path.startswith(ROOT + os.sep)) or not os.path.isdir(path):
+        raise BadRequest(f"Folder must exist inside the repository: {rel}")
+    return path
+
+
+# --------------------------------------------------------------------------- HTTP
+class Handler(BaseHTTPRequestHandler):
+    server_version = "aemctl-ui"
+
+    def log_message(self, fmt, *args):  # quieter log: one line per API call
+        if "/api/jobs/" not in self.path:
+            print("%s %s" % (self.address_string(), fmt % args), flush=True)
+
+    # --- helpers
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_error_json(self, code, msg):
+        self.send_json({"error": msg}, code)
+
+    def read_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1_000_000:
+            raise BadRequest("Request too large")
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except json.JSONDecodeError as e:
+            raise BadRequest(f"Invalid JSON: {e}") from e
+
+    def host_ok(self):
+        if not LOOPBACK:
+            return True
+        host = self.headers.get("Host") or ""
+        host = host.split("]")[0] + "]" if host.startswith("[") else host.split(":")[0]
+        return host in ALLOWED_HOSTS
+
+    def dispatch(self, method):
+        if not self.host_ok():  # DNS-rebinding guard while bound to loopback
+            return self.send_error_json(403, "Host not allowed")
+        # Custom header = browsers must preflight cross-site requests, which we never allow.
+        if method != "GET" and self.headers.get("X-Requested-With") != "aemctl-ui":
+            return self.send_error_json(403, "Missing X-Requested-With header")
+        url = urlparse(self.path)
+        parts = [p for p in url.path.split("/") if p]
+        q = parse_qs(url.query)
+        try:
+            if method == "GET":
+                return self.get(parts, q)
+            return self.post(parts, q)
+        except BadRequest as e:
+            self.send_error_json(400, str(e))
+        except Conflict as e:
+            self.send_error_json(409, str(e))
+        except Failed as e:
+            self.send_error_json(500, str(e))
+        except subprocess.TimeoutExpired:
+            self.send_error_json(504, "aemctl timed out")
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+    # --- routes
+    def get(self, parts, q):
+        if not parts or parts == ["index.html"]:
+            return self.static("index.html", "text/html; charset=utf-8")
+        if parts[0] != "api":
+            return self.send_error_json(404, "Not found")
+        r = parts[1:]
+        if r == ["info"]:
+            return self.send_json(aemctl_json("info"))
+        if r == ["envs"]:
+            envs = aemctl_json("list", "--json")
+            busy = {j.env: j.id for j in running_jobs() if j.env}
+            for e in envs:
+                e["job"] = busy.get(e["name"])
+            return self.send_json(envs)
+        if len(r) == 3 and r[0] == "envs" and r[2] == "status":
+            return self.send_json(aemctl_json("status", self.name(r[1]), "--json"))
+        if len(r) == 3 and r[0] == "envs" and r[2] == "logs":
+            name = self.name(r[1])
+            svc = (q.get("service") or ["author"])[0]
+            if svc not in SERVICES:
+                raise BadRequest("service must be author, publish or dispatcher")
+            tail = (q.get("tail") or ["300"])[0]
+            if not tail.isdigit() or int(tail) > 5000:
+                raise BadRequest("tail must be a number up to 5000")
+            out = subprocess.run([AEMCTL, "logs", name, svc, "--tail", tail], cwd=ROOT,
+                                 capture_output=True, text=True, timeout=60)
+            return self.send_json({"service": svc, "text": ANSI.sub("", out.stdout + out.stderr)})
+        if r == ["jobs"]:
+            jobs = sorted(JOBS.values(), key=lambda j: j.started, reverse=True)
+            return self.send_json([{k: v for k, v in j.to_json().items() if k != "lines"} for j in jobs])
+        if len(r) == 2 and r[0] == "jobs":
+            job = JOBS.get(r[1])
+            if not job:
+                return self.send_error_json(404, "No such job")
+            since = int((q.get("since") or ["0"])[0] or 0)
+            return self.send_json(job.to_json(since))
+        if r == ["packages-dirs"]:
+            return self.send_json(packages_dirs())
+        return self.send_error_json(404, "Not found")
+
+    def post(self, parts, q):
+        if not parts or parts[0] != "api":
+            return self.send_error_json(404, "Not found")
+        r = parts[1:]
+        if r == ["build"]:
+            body = self.read_json()
+            args = ["build"] + ([] if body.get("forms", True) else ["--no-forms"])
+            return self.send_json(start_job("build", None, args).to_json(), 202)
+        if r == ["envs"]:
+            return self.send_json(self.create(self.read_json()).to_json(), 202)
+        if len(r) == 3 and r[0] == "envs":
+            name, action = self.name(r[1]), r[2]
+            if action in ("start", "stop", "restart"):
+                return self.send_json(start_job(action, name, [action, name]).to_json(), 202)
+            if action == "destroy":
+                body = self.read_json()
+                args = ["destroy", name] + (["--keep-data"] if body.get("keep_data") else [])
+                return self.send_json(start_job("destroy", name, args).to_json(), 202)
+            if action == "install":
+                return self.send_json(self.install(name, q).to_json(), 202)
+        return self.send_error_json(404, "Not found")
+
+    # --- actions
+    @staticmethod
+    def name(n):
+        if not NAME_RE.match(n or ""):
+            raise BadRequest("Invalid name: use lowercase letters, digits and dashes (max 40).")
+        return n
+
+    def create(self, b):
+        name = self.name(b.get("name", ""))
+        args = ["create", name]
+        mem = str(b.get("memory") or "4g")
+        if not MEM_RE.match(mem):
+            raise BadRequest("Memory must look like 2g or 4096m")
+        args += ["--memory", mem]
+        if not b.get("forms", True):
+            args.append("--no-forms")
+        if not b.get("dispatcher", True):
+            args.append("--no-dispatcher")
+        if not b.get("debug", True):
+            args.append("--no-debug")
+        if b.get("packages"):
+            args += ["--packages", safe_repo_dir(b["packages"])]
+        if b.get("base_port"):
+            bp = str(b["base_port"])
+            if not bp.isdigit():
+                raise BadRequest("Base port must be a number")
+            args += ["--base-port", bp]
+        return start_job("create", name, args)
+
+    def install(self, name, q):
+        fname = os.path.basename((q.get("filename") or [""])[0])
+        if not re.match(r"^[A-Za-z0-9._+-]+\.zip$", fname):
+            raise BadRequest("Upload a .zip package (letters, digits, . _ + - in the name)")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > MAX_UPLOAD:
+            raise BadRequest("Empty or too large upload (max 2 GB)")
+        d = os.path.join(UPLOADS, uuid.uuid4().hex[:12])
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, fname)
+        with open(path, "wb") as f:
+            left = n
+            while left > 0:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        return start_job("install", name, ["install", name, path],
+                         cleanup=lambda: shutil.rmtree(d, ignore_errors=True))
+
+    def static(self, fname, ctype):
+        with open(os.path.join(STATIC, fname), "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def main():
+    if not os.access(AEMCTL, os.X_OK):
+        raise SystemExit(f"aemctl not found at {AEMCTL}")
+    srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
+    print(f"aemctl UI on http://{LISTEN}:{PORT}  (repo {ROOT})", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

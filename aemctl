@@ -36,7 +36,8 @@ Usage:
   ./aemctl start|stop|restart <name>
   ./aemctl status [<name>]                health of each service + URLs
   ./aemctl list                           all environments, ports, state
-  ./aemctl logs <name> [author|publish|dispatcher] [-f]
+  ./aemctl logs <name> [author|publish|dispatcher] [-f] [--tail N]
+  ./aemctl ui [start|stop|status|logs] [--port 9000] [--listen 127.0.0.1]   web UI
   ./aemctl install <name> <package.zip>   upload + install a package on author and publish
   ./aemctl destroy <name> [--keep-data]   remove containers, network, volumes and slot
   ./aemctl help
@@ -318,6 +319,12 @@ cmd_restart() {
 }
 
 cmd_status() {
+  local arg json=false
+  for arg in "$@"; do [ "$arg" = "--json" ] && json=true; done
+  if [ "$json" = true ]; then
+    for arg in "$@"; do [ "$arg" = "--json" ] || { status_json "$arg"; return; }; done
+    die "status --json needs an environment name"
+  fi
   detect_runtime
   local names n svc c st h r pkgs port url forms
   if [ -n "${1:-}" ]; then need_env "$1"; names="$1"; else names="$(registry_names)"; fi
@@ -348,19 +355,77 @@ cmd_status() {
   done
 }
 
+# Overall state from the author/publish container states.
+env_state() {
+  local a p
+  a="$(ctr_state "$(ctr_name "$1" author)")"; p="$(ctr_state "$(ctr_name "$1" publish)")"
+  if [ "$a" = running ] && [ "$p" = running ]; then echo running
+  elif [ "$a" = missing ] && [ "$p" = missing ]; then echo absent
+  elif [ "$a" = running ] || [ "$p" = running ]; then echo partial
+  else echo stopped; fi
+}
+
+# ./aemctl list --json : registry entries + container states (used by the web UI).
+list_json() {
+  detect_runtime
+  registry_init
+  local n states="{}" svc
+  for n in $(registry_names); do
+    local obj
+    obj="$(jq -n --arg st "$(env_state "$n")" '{state: $st, containers: {}}')"
+    for svc in author publish dispatcher; do
+      obj="$(printf '%s' "$obj" | jq --arg s "$svc" --arg v "$(ctr_state "$(ctr_name "$n" "$svc")")" '.containers[$s] = $v')"
+    done
+    states="$(printf '%s' "$states" | jq --arg n "$n" --argjson o "$obj" '.[$n] = $o')"
+  done
+  jq --argjson st "$states" '[.envs | to_entries | sort_by(.value.slot // 9999, .key)[]
+      | .value + {name: .key} + ($st[.key] // {state: "unknown", containers: {}})]' "$REGISTRY_FILE"
+}
+
+# ./aemctl status <name> --json : per-service state, health and readiness.
+status_json() {
+  need_env "$1"; detect_runtime
+  local n="$1" pkgs forms svc c st h r port hp out="[]"
+  pkgs="$(env_get "$n" PACKAGES_DIR)"; forms="$(env_get "$n" FORMS_ENABLED)"
+  for svc in author publish dispatcher; do
+    c="$(ctr_name "$n" "$svc")"; st="$(ctr_state "$c")"; h="$(ctr_health "$c")"
+    case "$svc" in
+      author) port=4502; hp="$(env_get "$n" AUTHOR_PORT)"; r="$(aem_service_state "$n" author "$port" "$pkgs" "$forms")" ;;
+      publish) port=4503; hp="$(env_get "$n" PUBLISH_PORT)"; r="$(aem_service_state "$n" publish "$port" "$pkgs" "$forms")" ;;
+      dispatcher)
+        hp="$(env_get "$n" DISPATCHER_PORT)"
+        if [ "$(env_get "$n" DISPATCHER_ENABLED)" != "true" ]; then st=disabled; h=-; r=-; else r="$(dispatcher_state "$n")"; fi ;;
+    esac
+    out="$(printf '%s' "$out" | jq --arg s "$svc" --arg st "$st" --arg h "$h" --arg r "$r" --argjson p "$hp" \
+      '. + [{service: $s, state: $st, health: $h, readiness: $r, port: $p}]')"
+  done
+  jq -n --arg n "$n" --arg sdk "$(env_get "$n" SDK_VERSION)" --arg fv "$(env_get "$n" FORMS_VERSION)" \
+     --argjson forms "$( [ "$forms" = true ] && echo true || echo false )" --arg pk "$pkgs" \
+     --arg st "$(env_state "$n")" --argjson svcs "$out" \
+     '{name: $n, state: $st, sdk_version: $sdk, forms: $forms, forms_version: $fv, packages_dir: $pk, services: $svcs}'
+}
+
+# ./aemctl info --json : current build (SDK, Forms, JDK) for the web UI.
+cmd_info() {
+  detect_runtime
+  local built=false
+  if load_current; then built=true; fi
+  jq -n --argjson built "$built" --arg sdk "${SDK_VERSION:-}" --arg full "${SDK_FULL_VERSION:-}" \
+     --arg forms "${FORMS_VERSION:-}" --arg jdk "${JDK_VERSION_BUILT:-}" --arg base "${BASE_IMAGE:-}" \
+     --arg disp "${DISPATCHER_TOOLS_VERSION:-}" \
+     '{images_built: $built, sdk_version: $sdk, sdk_full_version: $full, forms_version: $forms,
+       jdk_version: $jdk, base_image: $base, dispatcher_tools_version: $disp}'
+}
+
 cmd_list() {
-  local names n st a p d f
+  if [ "${1:-}" = "--json" ]; then list_json; return; fi
+  local names n st d f
   names="$(registry_names)"
   printf '%-16s %-6s %-7s %-7s %-10s %-11s %-10s %-14s %-6s %s\n' NAME SLOT AUTHOR PUBLISH DISPATCHER DEBUG STATE SDK FORMS CREATED
   [ -n "$names" ] || return 0
   if [ -z "${DOCKER:-}" ]; then detect_runtime; fi
   for n in $names; do
-    a="$(ctr_state "$(ctr_name "$n" author)")"; p="$(ctr_state "$(ctr_name "$n" publish)")"
-    d="$(ctr_state "$(ctr_name "$n" dispatcher)")"
-    if [ "$a" = running ] && [ "$p" = running ]; then st=running
-    elif [ "$a" = missing ] && [ "$p" = missing ]; then st=absent
-    elif [ "$a" = running ] || [ "$p" = running ]; then st=partial
-    else st=stopped; fi
+    st="$(env_state "$n")"
     [ "$(registry_get "$n" .extra.dispatcher)" = "false" ] && d="off" || d="$(registry_get "$n" .ports.dispatcher)"
     [ "$(registry_get "$n" .extra.forms)" = "true" ] && f="yes" || f="no"
     printf '%-16s %-6s %-7s %-7s %-10s %-11s %-10s %-14s %-6s %s\n' "$n" \
@@ -373,17 +438,21 @@ cmd_list() {
 cmd_logs() {
   local name="${1:-}"; shift || true
   need_env "$name"; detect_runtime
-  local svc="" follow=""
+  local svc="" follow="" tail=200
   while [ $# -gt 0 ]; do
     case "$1" in
       author|publish|dispatcher) svc="$1" ;;
       -f|--follow) follow="-f" ;;
+      --tail) tail="${2:-}"; shift
+              echo "$tail" | grep -Eq '^[0-9]+$' || die "--tail needs a number" ;;
       *) die "Unknown logs argument: $1" ;;
     esac
     shift
   done
+  local prefix=""
+  [ -z "$svc" ] || prefix="--no-log-prefix"
   # shellcheck disable=SC2086
-  env_compose "$name" logs --tail 200 $follow $svc
+  env_compose "$name" logs $prefix --tail "$tail" $follow $svc
 }
 
 cmd_install() {
@@ -441,6 +510,71 @@ cmd_destroy() {
   fi
 }
 
+# --- web UI ------------------------------------------------------------------------
+UI_CONTAINER="aem-sdk-ui"
+UI_IMAGE="aem-sdk-ui:local"
+
+cmd_ui() {
+  local sub=start port=9000 listen=127.0.0.1
+  case "${1:-}" in start|stop|restart|status|logs) sub="$1"; shift ;; esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) port="${2:-}"; shift 2 ;;
+      --listen) listen="${2:-}"; shift 2 ;;
+      *) die "Unknown option for ui: $1" ;;
+    esac
+  done
+  echo "$port" | grep -Eq '^[0-9]+$' || die "--port needs a number"
+  detect_runtime
+  case "$sub" in
+    stop)
+      if $DOCKER rm -f "$UI_CONTAINER" >/dev/null 2>&1; then ok "web UI stopped"; else warn "web UI was not running"; fi
+      return 0 ;;
+    status)
+      if [ "$(ctr_state "$UI_CONTAINER")" = running ]; then
+        ok "web UI running: $($DOCKER inspect --format '{{index .Config.Labels "aemctl.ui.url"}}' "$UI_CONTAINER")"
+      else
+        echo "web UI is not running (./aemctl ui start)"
+      fi
+      return 0 ;;
+    logs) $DOCKER logs --tail 100 -f "$UI_CONTAINER"; return ;;
+  esac
+
+  log "Building $UI_IMAGE"
+  $DOCKER build -q -t "$UI_IMAGE" -f "$ROOT/docker/ui/Dockerfile" "$ROOT/docker/ui" >/dev/null || die "UI image build failed"
+  $DOCKER rm -f "$UI_CONTAINER" >/dev/null 2>&1 || true
+
+  local hostcheck=0 url
+  case "$listen" in 127.0.0.1|localhost|::1) hostcheck=1 ;; esac
+  if [ "$listen" = 0.0.0.0 ]; then url="http://$(hostname):$port"; else url="http://$listen:$port"; fi
+  # Repo at the same absolute path, plus the Docker socket. label=disable: no SELinux relabel of the repo.
+  set -- --name "$UI_CONTAINER" --restart unless-stopped -d \
+    --label "aemctl.ui.url=$url" \
+    --security-opt label=disable \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    -v "$ROOT:$ROOT" -w "$ROOT" \
+    -e AEMCTL_ROOT="$ROOT" -e UI_PORT="$port" -e UI_HOST_CHECK="$hostcheck"
+  local d
+  for d in ${AEMCTL_UI_MOUNTS:-}; do   # extra folders (e.g. package folders outside the repo)
+    d="$(abs_dir "$d")"; set -- "$@" -v "$d:$d"
+  done
+  if [ "$(uname -s)" = "Linux" ]; then
+    # Host network: the UI sees host ports (ss) for slot allocation; run as the invoking user
+    # so files in envs/ stay owned by them.
+    local gid
+    gid="$(stat -c %g /var/run/docker.sock 2>/dev/null || echo 0)"
+    set -- "$@" --network host -e UI_LISTEN="$listen" --user "$(id -u):$(id -g)" --group-add "$gid"
+  else
+    # Docker Desktop: publish the port; mkdir lock to match aemctl on the macOS host (no flock there).
+    set -- "$@" -p "$listen:$port:$port" -e UI_LISTEN=0.0.0.0 -e AEMCTL_FORCE_MKDIR_LOCK=1
+  fi
+  $DOCKER run "$@" "$UI_IMAGE" >/dev/null || die "Could not start the web UI container"
+  ok "web UI: $url   (stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
+  if [ "$hostcheck" = 0 ]; then
+    warn "The UI has no login and listens on $listen: anyone who can reach port $port can control Docker on this host."
+  fi
+}
+
 # --- main --------------------------------------------------------------------------
 main() {
   local cmd="${1:-help}"; shift || true
@@ -452,6 +586,8 @@ main() {
     restart) cmd_restart "$@" ;;
     status) cmd_status "$@" ;;
     list|ls) cmd_list "$@" ;;
+    info) cmd_info "$@" ;;
+    ui) cmd_ui "$@" ;;
     logs) cmd_logs "$@" ;;
     install) cmd_install "$@" ;;
     destroy|rm) cmd_destroy "$@" ;;
