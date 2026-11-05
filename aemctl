@@ -41,6 +41,7 @@ Usage:
   ./aemctl install <name> <package.zip>   upload + install a package on author and publish
   ./aemctl destroy <name> [--keep-data]   remove containers, network, volumes and slot
   ./aemctl help
+  ./aemctl-docker <command>               the same CLI, run inside a container (host needs only Docker)
 
 Names: lowercase letters, digits and dashes. Ports for slot N (lowest free slot):
   author 4502+100N  publish 4503+100N  dispatcher 8080+100N  debug 5005/5006+100N
@@ -546,7 +547,7 @@ cmd_ui() {
 
   local hostcheck=0 url
   case "$listen" in 127.0.0.1|localhost|::1) hostcheck=1 ;; esac
-  if [ "$listen" = 0.0.0.0 ]; then url="http://$(hostname):$port"; else url="http://$listen:$port"; fi
+  if [ "$listen" = 0.0.0.0 ]; then url="http://${AEMCTL_HOST_NAME:-$(hostname)}:$port"; else url="http://$listen:$port"; fi
   # Repo at the same absolute path, plus the Docker socket. label=disable: no SELinux relabel of the repo.
   set -- --name "$UI_CONTAINER" --restart unless-stopped -d \
     --label "aemctl.ui.url=$url" \
@@ -558,7 +559,8 @@ cmd_ui() {
   for d in ${AEMCTL_UI_MOUNTS:-}; do   # extra folders (e.g. package folders outside the repo)
     d="$(abs_dir "$d")"; set -- "$@" -v "$d:$d"
   done
-  if [ "$(uname -s)" = "Linux" ]; then
+  # AEMCTL_HOST_OS: set by ./aemctl-docker (inside its container uname is always Linux).
+  if [ "${AEMCTL_HOST_OS:-$(uname -s)}" = "Linux" ]; then
     # Host network: the UI sees host ports (ss) for slot allocation; run as the invoking user
     # so files in envs/ stay owned by them.
     local gid

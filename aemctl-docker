@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# aemctl-docker: run ./aemctl inside a container (image aem-sdk-ui:local) instead of on the host.
+#
+#   ./aemctl-docker list
+#   ./aemctl-docker create myenv --memory 6g
+#   ./aemctl-docker logs myenv author -f
+#
+# The host only needs Docker. The container gets the Docker socket and the repo mounted at the
+# SAME absolute path, so the bind-mount paths aemctl writes into envs/*/ are valid for the daemon.
+# Existing paths given as arguments (packages folders, package zips) and the current directory
+# are mounted at the same path too.
+#
+# Env: AEMCTL_* / JDK_VERSION / OL_VERSION / AEM_ADMIN_* are passed through.
+#      AEMCTL_DOCKER_REBUILD=1 rebuilds the tool image first.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+IMAGE="aem-sdk-ui:local"
+DOCKER="${DOCKER:-docker}"
+SOCK="/var/run/docker.sock"
+
+die() { printf 'aemctl-docker: %s\n' "$*" >&2; exit 1; }
+
+command -v "$DOCKER" >/dev/null 2>&1 || die "docker not found"
+"$DOCKER" info >/dev/null 2>&1 || die "Docker is not running (start Docker Desktop / dockerd)"
+[ -S "$SOCK" ] || die "$SOCK not found (Docker Desktop: enable 'Allow the default Docker socket')"
+
+if [ "${AEMCTL_DOCKER_REBUILD:-0}" = 1 ] || ! "$DOCKER" image inspect "$IMAGE" >/dev/null 2>&1; then
+  printf '==> Building %s\n' "$IMAGE" >&2
+  "$DOCKER" build -q -t "$IMAGE" -f "$ROOT/docker/ui/Dockerfile" "$ROOT/docker/ui" >/dev/null \
+    || die "image build failed"
+fi
+
+# Mounts: repo + every extra directory, each at its own absolute path (deduplicated).
+MOUNTS=("$ROOT")
+add_mount() {
+  local d="$1" m
+  for m in "${MOUNTS[@]}"; do
+    case "$d" in "$m"|"$m"/*) return 0 ;; esac   # already covered
+  done
+  MOUNTS+=("$d")
+}
+abs_path() {   # existing file or dir -> absolute directory to mount
+  if [ -d "$1" ]; then (cd "$1" && pwd -P)
+  else (cd "$(dirname "$1")" && pwd -P); fi
+}
+
+WORKDIR="$(pwd -P)"
+add_mount "$WORKDIR"   # relative paths in arguments resolve against the current directory
+for a in "$@"; do
+  case "$a" in --*=*) a="${a#*=}" ;; esac
+  [ -n "$a" ] && [ -e "$a" ] && add_mount "$(abs_path "$a")"
+done
+for d in ${AEMCTL_UI_MOUNTS:-} ${AEMCTL_SDK_DIR:-} ${AEMCTL_ENVS_DIR:-} ${AEMCTL_BUILD_DIR:-}; do
+  [ -e "$d" ] && add_mount "$(abs_path "$d")"
+done
+
+opts=(--rm -i -w "$WORKDIR" --security-opt label=disable
+      -v "$SOCK:$SOCK" -e AEMCTL_ROOT="$ROOT" -e AEMCTL_HOST_OS="$(uname -s)" -e AEMCTL_HOST_NAME="$(hostname)")
+for d in "${MOUNTS[@]}"; do opts+=(-v "$d:$d"); done
+[ -t 0 ] && [ -t 1 ] && opts+=(-t)   # TTY for colours and Ctrl-C on 'logs -f' / waits
+
+while IFS='=' read -r var _; do
+  case "$var" in AEMCTL_ROOT|AEMCTL_HOST_OS|AEMCTL_HOST_NAME) continue ;; esac
+  opts+=(-e "$var")
+done < <(env | grep -E '^(AEMCTL_[A-Z_]+|JDK_VERSION|OL_VERSION|AEM_ADMIN_USER|AEM_ADMIN_PASSWORD)=' || true)
+
+if [ "$(uname -s)" = Linux ]; then
+  # Host network so port checks (ss) see the host's ports; run as the invoking user so files
+  # in envs/ stay owned by them.
+  gid="$(stat -c %g "$SOCK" 2>/dev/null || echo 0)"
+  opts+=(--network host --user "$(id -u):$(id -g)" --group-add "$gid")
+else
+  # Docker Desktop: flock is not reliable across the shared drive; use the same mkdir lock as
+  # aemctl on the macOS host. Ports used by Mac apps are not visible from here (other containers' are).
+  opts+=(-e AEMCTL_FORCE_MKDIR_LOCK=1)
+fi
+
+exec "$DOCKER" run "${opts[@]}" "$IMAGE" "$ROOT/aemctl" "$@"

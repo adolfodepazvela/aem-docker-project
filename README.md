@@ -73,6 +73,7 @@ Then open <http://localhost:4502> (admin / admin).
 ./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]
 ./aemctl list --json | status <name> --json | info   machine-readable output
 ./aemctl destroy <name> [--keep-data]
+./aemctl-docker <any aemctl command>      same CLI, run inside a container (host needs only Docker)
 ./aemctl help
 ```
 
@@ -125,6 +126,32 @@ networking (so port allocation sees host ports) and runs as your user. No extra 
   with `AEMCTL_UI_MOUNTS="/path/one /path/two" ./aemctl ui`.
 - `./aemctl ui restart` rebuilds the small UI image; the server code is read from the repo, so
   `git pull` + `./aemctl ui restart` updates it.
+
+## Running the CLI in a container (`./aemctl-docker`)
+
+`./aemctl-docker` runs `./aemctl` inside a throwaway container (the same `aem-sdk-ui:local` image as
+the web UI, built on first use), so the host only needs Docker; bash, jq, unzip etc. come from the
+image. Every argument is passed through unchanged:
+
+```bash
+./aemctl-docker list
+./aemctl-docker create myenv --memory 6g --packages ~/work/packages
+./aemctl-docker logs myenv author -f
+./aemctl-docker ui                      # the web UI works through it too
+```
+
+How it works: the Docker socket and this repo are mounted at the **same absolute path** as on the
+host, so the bind-mount paths aemctl writes into `envs/*/` are valid for the Docker daemon. The
+current directory and every existing path given as an argument (packages folder, package zip) are
+mounted at the same path too. `AEMCTL_*`, `JDK_VERSION`, `OL_VERSION` and `AEM_ADMIN_*` variables
+are passed through; `AEMCTL_DOCKER_REBUILD=1` rebuilds the image.
+
+- **Linux:** host network (port checks see host ports) and your user id, same as running
+  `./aemctl` directly.
+- **macOS (Docker Desktop):** paths must be in a shared folder (`/Users`, `/Volumes`, `/private`,
+  `/tmp` by default). The registry uses the mkdir lock, so `./aemctl` on the Mac and
+  `./aemctl-docker` can be used side by side. Ports in use by Mac apps (not containers) are not
+  seen; if a create fails with "port is already allocated", use `--base-port`.
 
 ## Ports
 
@@ -231,6 +258,7 @@ the container applies it the same way the SDK's `docker_run.sh` does, with `AEM_
 
 ```
 aemctl                       CLI
+aemctl-docker                the same CLI, run inside a container
 docker/base/Dockerfile       Oracle Linux + Oracle JDK 21 + tools, user aem
 docker/aem/Dockerfile        author/publish image (run mode build arg)
 docker/aem/start.sh          container entrypoint (packages, Forms ordering, JVM/debug options)
