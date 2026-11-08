@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AEM SDK Environments</title>
+<title>AEM Environments</title>
 <style>
 :root {
   --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #e1e5ec;
@@ -104,7 +104,7 @@ input[type=text], input[type=number], select { font: inherit; padding: 7px 9px; 
 <body>
 <header>
   <div>
-    <h1>AEM SDK Environments</h1>
+    <h1>AEM Environments</h1>
     <div class="chips" id="info"><span class="chip">loading…</span></div>
   </div>
   <div class="actions">
@@ -129,6 +129,8 @@ input[type=text], input[type=number], select { font: inherit; padding: 7px 9px; 
     <div class="dlg-body">
       <label>Name <input type="text" name="name" required pattern="[a-z0-9][a-z0-9-]{0,39}" placeholder="dev" autocomplete="off">
         <span class="hint">Lowercase letters, digits and dashes. Ports are assigned automatically.</span></label>
+      <label>AEM version <select name="aem" id="create-aem"></select>
+        <span class="hint" id="aem-hint"></span></label>
       <div class="row">
         <label>Max heap per instance
           <select name="memory"><option>2g</option><option>3g</option><option selected>4g</option><option>6g</option><option>8g</option></select></label>
@@ -153,8 +155,8 @@ input[type=text], input[type=number], select { font: inherit; padding: 7px 9px; 
   <form method="dialog">
     <div class="dlg-head"><h3>Build images</h3></div>
     <div class="dlg-body">
-      <p class="sub" style="margin:0">Builds the author, publish and dispatcher images from the highest AEM SDK in
-        <code>sdk/</code>. Existing environments keep running on their images.</p>
+      <label>AEM version <select id="build-aem"></select></label>
+      <p class="sub" style="margin:0" id="build-hint"></p>
       <label class="check"><input type="checkbox" id="build-forms" checked> Include the AEM Forms add-on images</label>
     </div>
     <div class="dlg-foot"><button value="cancel">Cancel</button><button value="ok" class="primary">Build</button></div>
@@ -214,6 +216,19 @@ input[type=text], input[type=number], select { font: inherit; padding: 7px 9px; 
 const $ = (s, el = document) => el.querySelector(s);
 const host = location.hostname;
 const state = { envs: [], status: {}, info: null, jobs: [] };
+// Internal keys (as stored per environment) -> CLI names used by the API.
+const FLAVORS = ["sdk", "65", "lts"];
+const FLAVOR_CLI = { sdk: "sdk", "65": "6.5", lts: "lts" };
+const FLAVOR_LABEL = { sdk: "AEM SDK", "65": "AEM 6.5", lts: "AEM 6.5 LTS" };
+const FLAVOR_DIR = { sdk: "sdk", "65": "aem65", lts: "aemlts" };
+function flavorInfo(k) { return ((state.info || {}).flavors || {})[k] || null; }
+function flavorOptions(sel) {
+  return FLAVORS.map(k => {
+    const f = flavorInfo(k);
+    const st = !f ? "" : f.images_built ? ` ${f.version}` : f.files_present ? " (not built yet)" : ` (no files in ${FLAVOR_DIR[k]}/)`;
+    return `<option value="${k}" ${k === sel ? "selected" : ""}>${esc(FLAVOR_LABEL[k] + st)}</option>`;
+  }).join("");
+}
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 4000); }
@@ -261,9 +276,13 @@ function envBadge(s) {
 function renderInfo() {
   const i = state.info;
   if (!i) return;
-  const chips = i.images_built
-    ? [`SDK ${i.sdk_version}`, i.forms_version ? `Forms ${i.forms_version}` : "no Forms images", `Oracle JDK ${i.jdk_version}`, `Dispatcher ${i.dispatcher_tools_version}`]
-    : ["Images not built yet"];
+  const chips = FLAVORS.map(k => {
+    const f = (i.flavors || {})[k];
+    if (!f) return null;
+    if (!f.images_built) return `${f.label}: ${f.files_present ? "not built" : "no files in " + f.folder + "/"}`;
+    return `${f.label} ${f.version}${f.forms_version ? " + Forms" : ""} · JDK ${f.jdk_version}`;
+  }).filter(Boolean);
+  if (i.dispatcher_tools_version) chips.push(`Dispatcher ${i.dispatcher_tools_version}`);
   $("#info").innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join("");
 }
 
@@ -282,7 +301,7 @@ function renderEnvs() {
   const el = $("#envs");
   if (!state.envs.length) {
     el.className = "";
-    el.innerHTML = `<div class="empty"><p><strong>No environments yet.</strong></p><p>Create one to get an Author, Publish and Dispatcher with automatic ports.</p>
+    el.innerHTML = `<div class="empty"><p><strong>No environments yet.</strong></p><p>Create one to get an Author, Publish and Dispatcher (AEM SDK, 6.5 or 6.5 LTS) with automatic ports.</p>
       <button class="primary" onclick="openCreate()">New environment</button></div>`;
     return;
   }
@@ -291,13 +310,14 @@ function renderEnvs() {
     const st = state.status[e.name];
     const p = e.ports || {};
     const forms = e.extra && e.extra.forms ? `Forms ${esc(e.extra.forms_version || "")}` : "no Forms";
+    const fl = (e.extra && e.extra.flavor) || "sdk";
     const busy = e.job
       ? `<div class="busy"><span class="spin"></span> working… <a href="#" onclick="showJob('${e.job}');return false">show output</a></div>` : "";
     const running = e.state === "running" || e.state === "partial";
     const dis = e.job ? "disabled" : "";
     return `<article class="card">
       <div class="card-head"><h2>${esc(e.name)}</h2>${envBadge(e.state)}</div>
-      <div class="meta">SDK ${esc(e.sdk_version)} · ${forms} · slot ${e.slot ?? "custom"} · heap ${esc((e.extra || {}).memory || "?")} · debug ${p.author_debug}/${p.publish_debug}</div>
+      <div class="meta">${esc(FLAVOR_LABEL[fl] || fl)} ${esc(e.sdk_version)} · ${forms} · slot ${e.slot ?? "custom"} · heap ${esc((e.extra || {}).memory || "?")} · debug ${p.author_debug}/${p.publish_debug}</div>
       <table class="svc">
         ${svcRow(e, "author", "Author", p.author, st)}
         ${svcRow(e, "publish", "Publish", p.publish, st)}
@@ -383,16 +403,33 @@ async function openCreate() {
     const dirs = await api("/api/packages-dirs");
     $("#pkg-dirs").innerHTML = dirs.map(d => `<option value="${esc(d.path)}">${esc(d.path)}/ (${d.zips.length} zip${d.zips.length === 1 ? "" : "s"})</option>`).join("");
   } catch (e) { $("#pkg-dirs").innerHTML = `<option value="packages">packages/</option>`; }
-  const noForms = state.info && !state.info.forms_version;
-  f.forms.checked = !noForms; f.forms.disabled = !!noForms;
+  $("#create-aem").innerHTML = flavorOptions("sdk");
+  createFlavorChanged();
   $("#dlg-create").showModal(); f.name.focus();
+  // Build state may have changed (e.g. a build just finished): refresh without blocking the dialog.
+  refreshInfo().then(() => { const k = f.aem.value; $("#create-aem").innerHTML = flavorOptions(k); createFlavorChanged(); });
 }
+// Forms / dispatcher availability depends on the chosen AEM version.
+function createFlavorChanged() {
+  const f = $("#form-create"), k = f.aem.value, fi = flavorInfo(k), hints = [];
+  const built = fi && fi.images_built;
+  const noForms = built && !fi.forms_version;
+  f.forms.disabled = !!noForms; f.forms.checked = !noForms;
+  const noDisp = k !== "sdk" && state.info && !state.info.dispatcher_image;
+  f.dispatcher.disabled = !!noDisp; f.dispatcher.checked = !noDisp;
+  if (fi && !built) hints.push(fi.files_present ? "Images are built first (6.5/LTS: installs the service pack, 30-60 min)." : `Put the files in ${FLAVOR_DIR[k]}/ first.`);
+  if (built && fi.service_pack) hints.push(`Service pack ${fi.service_pack}.`);
+  if (noForms) hints.push("No Forms images for this version.");
+  if (noDisp) hints.push("No dispatcher: 6.5/LTS reuse the SDK dispatcher image, which is built with the SDK.");
+  $("#aem-hint").textContent = hints.join(" ");
+}
+$("#create-aem").onchange = createFlavorChanged;
 $("#btn-new").onclick = openCreate;
 $("#form-create").addEventListener("submit", async ev => {
   if (ev.submitter && ev.submitter.value !== "ok") return;
   ev.preventDefault();
   const f = ev.target;
-  const body = { name: f.name.value.trim(), memory: f.memory.value, packages: f.packages.value,
+  const body = { name: f.name.value.trim(), aem: FLAVOR_CLI[f.aem.value], memory: f.memory.value, packages: f.packages.value,
                  forms: f.forms.checked, dispatcher: f.dispatcher.checked, debug: f.debug.checked };
   if (f.base_port.value) body.base_port = f.base_port.value;
   try {
@@ -402,10 +439,24 @@ $("#form-create").addEventListener("submit", async ev => {
 });
 
 // ---------- build
-$("#btn-build").onclick = () => $("#dlg-build").showModal();
+function buildFlavorChanged() {
+  const k = $("#build-aem").value, fi = flavorInfo(k);
+  const where = k === "sdk"
+    ? "Builds the author, publish and dispatcher images from the highest AEM SDK zip in <code>sdk/</code>."
+    : `Builds author and publish images from the quickstart jar, license.properties, service pack and Forms add-on in <code>${FLAVOR_DIR[k]}/</code>. The service pack and Forms are installed during the build (30-60 min).`;
+  const files = fi && !fi.files_present ? ` <strong>No files found in ${FLAVOR_DIR[k]}/ yet.</strong>` : "";
+  $("#build-hint").innerHTML = where + files + " Existing environments keep running on their images.";
+}
+$("#build-aem").onchange = buildFlavorChanged;
+$("#btn-build").onclick = () => {
+  const render = () => { $("#build-aem").innerHTML = flavorOptions($("#build-aem").value || "sdk"); buildFlavorChanged(); };
+  render();
+  $("#dlg-build").showModal();
+  refreshInfo().then(render);
+};
 $("#dlg-build").addEventListener("close", async () => {
   if ($("#dlg-build").returnValue !== "ok") return;
-  try { const j = await api("/api/build", { method: "POST", json: { forms: $("#build-forms").checked } }); refreshJobs(); showJob(j.id); }
+  try { const j = await api("/api/build", { method: "POST", json: { aem: FLAVOR_CLI[$("#build-aem").value], forms: $("#build-forms").checked } }); refreshJobs(); showJob(j.id); }
   catch (e) { toast(e.message); }
 });
 

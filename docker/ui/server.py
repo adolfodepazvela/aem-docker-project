@@ -30,6 +30,7 @@ UPLOADS = os.path.join(ROOT, ".build", "uploads")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 MEM_RE = re.compile(r"^[0-9]+[mMgG]$")
 SERVICES = ("author", "publish", "dispatcher")
+AEM_VERSIONS = ("sdk", "6.5", "lts")
 MAX_UPLOAD = 2 * 1024 * 1024 * 1024  # 2 GB
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -252,7 +253,7 @@ class Handler(BaseHTTPRequestHandler):
         r = parts[1:]
         if r == ["build"]:
             body = self.read_json()
-            args = ["build"] + ([] if body.get("forms", True) else ["--no-forms"])
+            args = ["build", "--aem", self.aem(body)] + ([] if body.get("forms", True) else ["--no-forms"])
             return self.send_json(start_job("build", None, args).to_json(), 202)
         if r == ["envs"]:
             return self.send_json(self.create(self.read_json()).to_json(), 202)
@@ -275,9 +276,16 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("Invalid name: use lowercase letters, digits and dashes (max 40).")
         return n
 
+    @staticmethod
+    def aem(b):
+        v = str(b.get("aem") or "sdk")
+        if v not in AEM_VERSIONS:
+            raise BadRequest("AEM version must be sdk, 6.5 or lts")
+        return v
+
     def create(self, b):
         name = self.name(b.get("name", ""))
-        args = ["create", name]
+        args = ["create", name, "--aem", self.aem(b)]
         mem = str(b.get("memory") or "4g")
         if not MEM_RE.match(mem):
             raise BadRequest("Memory must look like 2g or 4096m")
