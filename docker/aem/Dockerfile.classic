@@ -1,0 +1,34 @@
+# AEM 6.5 / AEM 6.5 LTS image layers. Built and finished by ./aemctl build --aem 6.5|lts:
+#
+#   1. target "unpacked"   quickstart unpacked on aem-base           -> aem-<flavor>-unpacked:<version>
+#   2. a container runs docker/aem/bake.sh on it (first start with the run mode, service pack),
+#      and is committed                                              -> aem-<flavor>-<runmode>:<version>
+#   3. target "forms-libs" adds the Forms native OS libraries to (2) -> temporary image
+#   4. a container runs bake.sh forms on (3) (Forms add-on + post-install config), committed
+#                                                                    -> aem-<flavor>-<runmode>:<version>-forms
+#
+# Steps 2 and 4 run AEM in a normal container (not inside `docker build`) so its logs can be followed
+# and, on failure, inspected (`docker logs`, `docker cp`). The image config (CMD, ENV, VOLUME, labels)
+# is set on commit, see build_classic in scripts/lib/classic.sh.
+#
+# Build context (staged by aemctl): aem-quickstart.jar license.properties start.sh bake.sh forms-native.sh
+ARG BASE_IMAGE=aem-base:latest
+
+# ---------------------------------------------------------------- 1. unpack
+FROM ${BASE_IMAGE} AS unpacked
+USER aem
+WORKDIR /aem
+COPY --chown=aem:aem aem-quickstart.jar license.properties /aem/
+RUN set -eux; \
+    java -jar aem-quickstart.jar -unpack -nobrowser; \
+    mkdir -p crx-quickstart/repository crx-quickstart/logs crx-quickstart/install; \
+    test -d crx-quickstart/app
+COPY --chown=aem:aem --chmod=0755 start.sh bake.sh /aem/
+
+# ---------------------------------------------------------------- 3. Forms native libraries
+FROM ${BASE_IMAGE} AS forms-libs
+USER root
+COPY --chmod=0755 forms-native.sh /tmp/forms-native.sh
+RUN /tmp/forms-native.sh && rm -f /tmp/forms-native.sh
+USER aem
+WORKDIR /aem

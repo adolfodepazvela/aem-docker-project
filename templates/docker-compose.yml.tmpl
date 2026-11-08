@@ -11,7 +11,7 @@ x-aem: &aem
 services:
   author:
     <<: *aem
-    image: aem-sdk-author:${AEM_IMAGE_TAG}
+    image: ${AEM_IMAGE_PREFIX}-author:${AEM_IMAGE_TAG}
     container_name: aem-${ENV_NAME}-author
     hostname: author
     environment:
@@ -38,7 +38,7 @@ services:
 
   publish:
     <<: *aem
-    image: aem-sdk-publish:${AEM_IMAGE_TAG}
+    image: ${AEM_IMAGE_PREFIX}-publish:${AEM_IMAGE_TAG}
     container_name: aem-${ENV_NAME}-publish
     hostname: publish
     environment:
@@ -65,7 +65,7 @@ services:
   dispatcher:
     profiles: ["dispatcher"]
     restart: unless-stopped
-    image: aem-sdk-dispatcher:${SDK_VERSION}
+    image: aem-sdk-dispatcher:${DISPATCHER_TAG}
     container_name: aem-${ENV_NAME}-dispatcher
     hostname: dispatcher
     depends_on:

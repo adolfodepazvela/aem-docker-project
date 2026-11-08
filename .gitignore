@@ -1,6 +1,10 @@
 # --- Licensed binaries: never commit (Adobe / Oracle) ---
 sdk/*
 !sdk/.gitkeep
+aem65/*
+!aem65/.gitkeep
+aemlts/*
+!aemlts/.gitkeep
 packages/*
 !packages/.gitkeep
 *.jar

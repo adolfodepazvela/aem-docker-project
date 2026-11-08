@@ -10,7 +10,7 @@
 # Existing paths given as arguments (packages folders, package zips) and the current directory
 # are mounted at the same path too.
 #
-# Env: AEMCTL_* / JDK_VERSION / OL_VERSION / AEM_ADMIN_* are passed through.
+# Env: AEMCTL_* / JDK_VERSION / OL_VERSION / AEM65_JDK_MAJOR / AEMLTS_JDK_MAJOR / AEM_ADMIN_* are passed through.
 #      AEMCTL_DOCKER_REBUILD=1 rebuilds the tool image first.
 set -euo pipefail
 
@@ -63,7 +63,7 @@ for d in "${MOUNTS[@]}"; do opts+=(-v "$d:$d"); done
 while IFS='=' read -r var _; do
   case "$var" in AEMCTL_ROOT|AEMCTL_HOST_OS|AEMCTL_HOST_NAME) continue ;; esac
   opts+=(-e "$var")
-done < <(env | grep -E '^(AEMCTL_[A-Z_]+|JDK_VERSION|OL_VERSION|AEM_ADMIN_USER|AEM_ADMIN_PASSWORD)=' || true)
+done < <(env | grep -E '^(AEMCTL_[A-Z0-9_]+|JDK_VERSION|OL_VERSION|AEM65_JDK_MAJOR|AEMLTS_JDK_MAJOR|AEM_ADMIN_USER|AEM_ADMIN_PASSWORD)=' || true)
 
 if [ "$(uname -s)" = Linux ]; then
   # Host network so port checks (ss) see the host's ports; run as the invoking user so files

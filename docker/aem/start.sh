@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Starts the AEM SDK quickstart in the foreground (container PID 1 via exec).
+# Starts the AEM quickstart (SDK, 6.5 or 6.5 LTS) in the foreground (container PID 1 via exec).
+# Also used by bake.sh to start AEM during the 6.5/LTS image builds.
 #
 # Env:
 #   AEM_RUNMODES     e.g. author,local
@@ -63,7 +64,8 @@ else
   copy_packages
 fi
 
-# Java 17/21 flags recommended by Adobe for the AEM SDK.
+# Flags Adobe documents for AEM on Java 11/17/21 (SDK, 6.5 on Java 11, 6.5 LTS).
+# disableZip64ExtraFieldValidation: needed by AEM 6.5 on JDK 11.0.20+ (package installs fail otherwise).
 JAVA_MODULE_OPTS="--add-opens=java.desktop/com.sun.imageio.plugins.jpeg=ALL-UNNAMED \
 --add-opens=java.base/sun.net.www.protocol.jrt=ALL-UNNAMED \
 --add-opens=java.naming/javax.naming.spi=ALL-UNNAMED \
@@ -71,14 +73,16 @@ JAVA_MODULE_OPTS="--add-opens=java.desktop/com.sun.imageio.plugins.jpeg=ALL-UNNA
 --add-opens=java.base/java.lang=ALL-UNNAMED \
 --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED \
 --add-opens=java.base/java.net=ALL-UNNAMED \
--Dnashorn.args=--no-deprecation-warning"
+-Dnashorn.args=--no-deprecation-warning \
+-Djdk.util.zip.disableZip64ExtraFieldValidation=true"
 
 DEBUG_OPTS=""
 if [ "${AEM_DEBUG:-false}" = "true" ]; then
   DEBUG_OPTS="-agentlib:jdwp=transport=dt_socket,server=y,suspend=${AEM_DEBUG_SUSPEND:-n},address=*:${AEM_DEBUG_PORT:-5005}"
 fi
 
-echo "[start.sh] AEM SDK ${AEM_SDK_VERSION:-?} runmodes=${AEM_RUNMODES} port=${AEM_PORT} debug=${AEM_DEBUG:-false}"
+case "${AEM_FLAVOR:-sdk}" in 65) label="AEM 6.5" ;; lts) label="AEM 6.5 LTS" ;; *) label="AEM SDK" ;; esac
+echo "[start.sh] $label ${AEM_SDK_VERSION:-?} runmodes=${AEM_RUNMODES} port=${AEM_PORT} debug=${AEM_DEBUG:-false}"
 java -version 2>&1 | sed 's/^/[start.sh] /'
 
 # shellcheck disable=SC2086  # word splitting of option strings is intended

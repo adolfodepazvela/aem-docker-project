@@ -38,11 +38,25 @@ bundles_ok() {
   [ "$#" -ge 5 ] && [ "$1" -gt 0 ] && [ $(( $2 + $3 )) -eq "$1" ]
 }
 
-# Forms add-on bundles = symbolic name contains "forms" (case-insensitive).
-# forms_bundles_problems CONTAINER PORT -> prints "<symbolicName> <state>" for each forms bundle that is
-# not Active/Fragment, or "no-forms-addon" if the add-on's forms foundation bundle is missing.
+# Forms add-on readiness.
+#   SDK:      add-on bundles = symbolic name contains "forms"; the add-on is present when its
+#             forms foundation bundle is.
+#   6.5/LTS:  the add-on is present when Package Manager shows adobe-aemfd-*-pkg as installed;
+#             its bundles have "forms", "aemfd" or "aemds" in the symbolic name.
+# forms_bundles_problems CONTAINER PORT [FLAVOR] -> prints "<symbolicName> <state>" for each add-on
+# bundle that is not Active/Fragment, or "no-forms-addon" if the add-on is missing.
 forms_bundles_problems() {
-  aem_curl "$1" "$2" /system/console/bundles.json | jq -r '
+  local c="$1" port="$2" flavor="${3:-sdk}"
+  if [ "$flavor" != "sdk" ]; then
+    aem_curl "$c" "$port" /crx/packmgr/list.jsp \
+      | jq -e '[.results[]? | select((.name | test("^adobe-aemfd-.*pkg$")) and (.lastUnpacked // 0) != 0)] | length > 0' \
+        >/dev/null 2>&1 || { echo "no-forms-addon"; return 0; }
+    aem_curl "$c" "$port" /system/console/bundles.json | jq -r '
+      .data[]? | select(.symbolicName | test("forms|aemfd|aemds"; "i"))
+      | select(.state != "Active" and .state != "Fragment") | "\(.symbolicName) \(.state)"' 2>/dev/null || true
+    return 0
+  fi
+  aem_curl "$c" "$port" /system/console/bundles.json | jq -r '
     [.data[]? | select(.symbolicName | test("forms"; "i"))] as $f
     | if ($f | map(select(.symbolicName | test("forms.foundation"; "i"))) | length) == 0
       then "no-forms-addon"
@@ -50,9 +64,11 @@ forms_bundles_problems() {
       end' 2>/dev/null || echo "no-forms-addon"
 }
 
-forms_bundle_count() {
+forms_bundle_count() {  # CONTAINER PORT [FLAVOR]
+  local re="forms"
+  [ "${3:-sdk}" = sdk ] || re="forms|aemfd|aemds"
   aem_curl "$1" "$2" /system/console/bundles.json \
-    | jq '[.data[]? | select(.symbolicName | test("forms"; "i"))] | length' 2>/dev/null || echo 0
+    | jq --arg re "$re" '[.data[]? | select(.symbolicName | test($re; "i"))] | length' 2>/dev/null || echo 0
 }
 
 # Reads META-INF/vault/properties.xml of /packages/<file> inside the container.
@@ -83,10 +99,10 @@ packages_missing() {
   done
 }
 
-# aem_service_state ENV SERVICE PORT PACKAGES_DIR [FORMS=true|false] -> one of:
+# aem_service_state ENV SERVICE PORT PACKAGES_DIR [FORMS=true|false] [FLAVOR=sdk] -> one of:
 #   missing | stopped | starting(http N) | bundles:<a>/<t> | forms-pending:<n> | packages-pending:<list> | ready
 aem_service_state() {
-  local env="$1" svc="$2" port="$3" pkgs="$4" forms="${5:-false}" c st code counts miss fp
+  local env="$1" svc="$2" port="$3" pkgs="$4" forms="${5:-false}" flavor="${6:-sdk}" c st code counts miss fp
   c="$(ctr_name "$env" "$svc")"
   st="$(ctr_state "$c")"
   case "$st" in missing) echo missing; return ;; running) ;; *) echo stopped; return ;; esac
@@ -99,7 +115,7 @@ aem_service_state() {
     echo "bundles:$(( ${2:-0} + ${3:-0} ))/${1:-?}"; return
   fi
   if [ "$forms" = "true" ]; then
-    fp="$(forms_bundles_problems "$c" "$port")"
+    fp="$(forms_bundles_problems "$c" "$port" "$flavor")"
     if [ "$fp" = "no-forms-addon" ]; then echo "forms-pending:addon-not-installed"; return; fi
     if [ -n "$fp" ]; then echo "forms-pending:$(printf '%s\n' "$fp" | wc -l | tr -d ' ')-inactive"; return; fi
   fi
