@@ -84,3 +84,33 @@ The reference repo has no Forms setup. Sources used (checked 2026-11-04):
   `261000` = 2026.10), because the add-on build numbers are unrelated to the SDK build numbers.
 - **Admin credentials**: the SDK default `admin/admin` is kept (and written to `envs/<name>/.env`),
   since quickstart has no supported, stable way to set another password on the SDK's first start.
+
+## AEM 6.5 / AEM 6.5 LTS support (added later)
+
+Decisions (agreed with the project owner):
+- **Drop folders** `aem65/` and `aemlts/` (not `sdk/`): service packs and Forms add-ons of 6.5 and LTS
+  use the same package names, so separate folders avoid guessing. Zips are classified by
+  `META-INF/vault/properties.xml` (`aem-service-pkg`, `adobe-aemfd-linux-pkg`), not by file name.
+- **Service pack and Forms baked into the image** (`docker/aem/Dockerfile.classic`, `docker/aem/bake.sh`)
+  instead of installing on each environment's first start: the install takes long and needs restarts,
+  so it is done once per build. AEM runs in a normal container that is then `docker commit`ed (a first
+  version ran it inside `docker build`, where AEM's logs could not be inspected). The zips are bind-mounted read-only, so they do not add image layers.
+- After a package install the bake waits for the bundle counts to settle, restarts AEM, and only then
+  requires all bundles active; if some stay inactive it fails and prints Felix's unresolved requirements.
+- The build checks the quickstart jar's manifest and refuses an AEM SDK jar renamed to look like 6.5
+  (found in practice: a 2023.4 SDK named `AEM_6.5_Quickstart.jar` - SP23's updater bundle could not
+  resolve `org.apache.sling.installer.api` because the SDK's API regions hide it).
+- **Dispatcher**: 6.5/LTS environments reuse the SDK's AEMaaCS dispatcher image and `dispatcher/src`.
+
+Sources:
+- Java: AEM 6.5 service packs run on Java 8/11 (Oracle JDK 11 used here); AEM 6.5 LTS needs Oracle
+  Java 17/21 — [6.5 LTS in-place upgrade](https://experienceleague.adobe.com/en/docs/experience-manager-65-lts/content/implementing/deploying/upgrading/in-place-upgrade).
+- Forms add-on mandatory post-install steps (deserialization firewall allowlist `sun.util.calendar`;
+  `sling.bootdelegation.class.com.rsa.jsafe.provider.JsafeJCE=com.rsa.*`; wait until the log is stable
+  before restarting) — [Install and configure AEM Forms on OSGi (6.5)](https://experienceleague.adobe.com/en/docs/experience-manager-65/content/forms/install-aem-forms/osgi-installation/installing-configuring-aem-forms-osgi).
+- BouncyCastle boot delegation (`sling.bootdelegation.class.org.bouncycastle...=org.bouncycastle.*`) —
+  [AEM Forms 6.5 LTS KB ka-34137](https://experienceleague.adobe.com/en/docs/experience-cloud-kcs/kbarticles/ka-34137).
+- The Forms add-on package metadata names the service pack it requires (e.g. 6.0.1360 →
+  `aem-service-pkg:6.5.23.0`); the build compares it with the service pack in the folder.
+- `-Djdk.util.zip.disableZip64ExtraFieldValidation=true` is added to the JVM options: AEM 6.5 package
+  installs fail on JDK 11.0.20+ without it (Adobe KB); harmless on the SDK and LTS.

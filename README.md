@@ -1,13 +1,15 @@
-# AEM SDK Docker environments
+# AEM Docker environments (SDK, 6.5, 6.5 LTS)
 
-Isolated, named **AEM as a Cloud Service SDK** environments in Docker. Each environment has an
+Isolated, named AEM environments in Docker — **AEM as a Cloud Service SDK**, **AEM 6.5** or
+**AEM 6.5 LTS**, chosen per environment with `--aem sdk|6.5|lts`. Each environment has an
 **Author**, a **Publish** and a **Dispatcher** container, its own network and volumes, and
 automatically assigned ports, so several environments can run side by side.
 
 - Host: **Oracle Linux 8+** (also tested on macOS with Docker Desktop)
-- Images: `oraclelinux:8` + **Oracle JDK 21**, latest AEM SDK found in `sdk/`
+- Images: `oraclelinux:8` + **Oracle JDK 21** (SDK, 6.5 LTS) or **Oracle JDK 11** (AEM 6.5);
+  latest AEM SDK found in `sdk/`, or the 6.5 / LTS quickstart + service pack + Forms add-on in `aem65/` / `aemlts/`
 - Dispatcher: the AEMaaCS dispatcher image from the same SDK's dispatcher tools
-- Optional **AEM Forms add-on** (`.far`) on Author and Publish, matched to the SDK version
+- Optional **AEM Forms add-on** on Author and Publish (SDK `.far`, or the 6.5/LTS `adobe-aemfd-linux-pkg` zip)
 - One CLI: `./aemctl`, plus a web UI: `./aemctl ui`
 
 ## Prerequisites
@@ -20,6 +22,7 @@ automatically assigned ports, so several environments can run side by side.
 | Disk | ~7 GB for images + 3–5 GB per environment |
 | AEM SDK zip | see below |
 | Oracle JDK 21 for Linux | `jdk-21.x_linux-x64_bin.rpm` (or `.tar.gz`; `aarch64` on ARM hosts) |
+| Oracle JDK 11 for Linux | only for AEM 6.5: `jdk-11.0.x_linux-x64_bin.tar.gz` (or `.rpm`) in `jdk/` |
 
 Check a host without changing anything: `./scripts/setup-host.sh --check`
 
@@ -49,6 +52,11 @@ Download *Linux RPM* (preferred) or *Linux Compressed Archive* for your CPU from
 it in the repo root or in `jdk/`. The build picks the file matching the Docker engine's CPU (x64 / aarch64).
 Pin a version with `JDK_VERSION=21.0.13.0.3 ./aemctl build`. The build fails if `java` is not Oracle's.
 
+### AEM 6.5 and AEM 6.5 LTS (optional)
+
+See [AEM 6.5 and AEM 6.5 LTS](#aem-65-and-aem-65-lts) below: put the quickstart jar, `license.properties`,
+service pack and Forms add-on in `aem65/` or `aemlts/`, then `./aemctl create <name> --aem 6.5` (or `lts`).
+
 ## Quick start
 
 ```bash
@@ -62,8 +70,8 @@ Then open <http://localhost:4502> (admin / admin).
 ## CLI reference
 
 ```
-./aemctl build [--sdk <zip>] [--no-forms]  build/refresh images from latest SDK in sdk/
-./aemctl create <name> [--packages DIR] [--no-dispatcher] [--no-forms] [--memory 4g]
+./aemctl build [--aem sdk|6.5|lts] [--sdk <zip>] [--no-forms]   build/refresh images (default sdk)
+./aemctl create <name> [--aem sdk|6.5|lts] [--packages DIR] [--no-dispatcher] [--no-forms] [--memory 4g]
                        [--base-port PORT] [--dispatcher-src DIR] [--no-debug] [--no-wait]
 ./aemctl start|stop|restart <name>
 ./aemctl status [<name>]                health of each service + URLs
@@ -96,6 +104,10 @@ Then open <http://localhost:4502> (admin / admin).
 | `AEMCTL_RUNTIME` | `docker` | `podman` to try Podman |
 | `AEMCTL_SKIP_DISPATCHER_VALIDATE` | `0` | `1` skips `validate.sh` during build |
 | `AEMCTL_REBUILD` | `0` | `1` rebuilds the base image too |
+| `AEMCTL_AEM65_DIR` / `AEMCTL_AEMLTS_DIR` | `aem65/` / `aemlts/` | drop folders for AEM 6.5 / 6.5 LTS |
+| `AEM65_JDK_MAJOR` / `AEMLTS_JDK_MAJOR` | `11` / `21` | Oracle JDK major version for 6.5 / LTS images |
+| `AEMCTL_BAKE_JVM_OPTS` | `-Xms1g -Xmx4g` | heap while the 6.5/LTS image build runs AEM |
+| `AEMCTL_BAKE_TIMEOUT` | `5400` | seconds each wait inside the 6.5/LTS image build may take |
 
 ## Web UI
 
@@ -106,9 +118,10 @@ Then open <http://localhost:4502> (admin / admin).
 
 A browser dashboard for the same operations as the CLI: every environment with its state, ports
 (links to Author, Publish, Dispatcher), Forms and per-service readiness (auto-refresh); **create**
-(name, heap, packages folder, Forms, dispatcher, debug, base port), **start / stop / restart**,
+(name, **AEM version: SDK / 6.5 / 6.5 LTS**, heap, packages folder, Forms, dispatcher, debug, base port), **start / stop / restart**,
 **logs** (author / publish / dispatcher, auto-refresh), **install package** (upload a zip),
-**destroy** (type the name to confirm, optional keep-data) and **build images**. Each action runs
+**destroy** (type the name to confirm, optional keep-data) and **build images** (pick the AEM version).
+The header shows what is built for each AEM version. Each action runs
 `./aemctl` as a background job; its output streams live and recent jobs are listed under *Activity*.
 
 How it runs: a small container `aem-sdk-ui` (Docker CLI + Python standard library server,
@@ -209,6 +222,76 @@ To add a package to a running environment without restarting:
   microservices SDK (`forms-native-sdk`, `forms-java-sdk`); it is not used by this project.
 - Forms adds memory use; keep `--memory 4g` per instance where possible.
 
+## AEM 6.5 and AEM 6.5 LTS
+
+`--aem 6.5` and `--aem lts` create the same Author + Publish + Dispatcher layout from an on-premise
+quickstart instead of the SDK. Everything else (ports, packages, `start/stop/logs/install/destroy`,
+web UI) works the same.
+
+| | AEM 6.5 | AEM 6.5 LTS |
+|---|---|---|
+| Drop folder | `aem65/` | `aemlts/` |
+| Java | Oracle JDK **11** | Oracle JDK **21** |
+| Images | `aem-65-{author,publish}:<sp>[-forms]` | `aem-lts-{author,publish}:<sp>[-forms]` |
+
+**What goes in the folder** (all from [Adobe Software Distribution](https://experience.adobe.com/#/downloads),
+copied unchanged):
+
+| File | Required | Detected by |
+|---|---|---|
+| quickstart jar (any name, e.g. `AEM_6.5_Quickstart.jar`) | yes | `*.jar`; several → highest version in the name |
+| `license.properties` | yes | file name |
+| service pack, e.g. `aem-service-pkg-6.5.23.0.zip` | no | package name `aem-service-pkg` in `META-INF/vault/properties.xml`; several → highest version |
+| Forms add-on for Linux, e.g. `adobe-aemfd-linux-pkg-6.0.1360.zip` | no | package name `adobe-aemfd-linux-pkg` |
+
+Other zips are ignored with a warning (project packages belong in `packages/`). The Forms add-on
+declares the service pack it needs; the build warns if it differs from the one in the folder and skips
+Forms if there is no service pack at all.
+
+**Service pack and Forms are installed while the images are built**, unlike the SDK:
+
+1. `docker build` unpacks the quickstart (`aem-65-unpacked:<sp>`, shared by Author and Publish).
+2. For each run mode, a normal container `aem-65-bake-<author|publish>` runs `docker/aem/bake.sh`: it
+   starts AEM with the run mode (`author,local` / `publish,local`), waits until all bundles are active,
+   installs the service pack through Package Manager, waits until it and the bundles have settled,
+   **restarts AEM** (bundles updated by a service pack often finish only after a restart), checks that
+   every bundle is active, and stops AEM cleanly. The container is then committed as the image.
+3. For the `-forms` images: the Forms native OS libraries are added, the add-on is installed the same way
+   (including its sub-packages), Adobe's mandatory post-install steps are applied — `sun.util.calendar`
+   in the Deserialization Firewall allowlist and the RSA/BouncyCastle `sling.bootdelegation` lines in
+   `sling.properties` — AEM is restarted once more and committed.
+
+AEM runs in a normal container (not inside `docker build`) so you can watch it:
+`docker logs -f aem-65-bake-author`, or `docker exec aem-65-bake-author tail -f crx-quickstart/logs/error.log`.
+If a step fails, the build stops, lists bundles that are not active and why (unresolved imports),
+keeps the container, and copies AEM's logs to `.build/bake-logs/<container>/`.
+
+The image tag is the service pack version (e.g. `aem-65-author:6.5.23.0`). The finished repository is
+in the image; each environment copies it into its own volume on first start, so `create` takes
+minutes instead of the service-pack install time. The build itself is slow (30–60 minutes per run mode
+with Forms) and the images are large (several GB each).
+
+```bash
+cp ~/Downloads/AEM_6.5_Quickstart.jar ~/Downloads/license.properties \
+   ~/Downloads/aem-service-pkg-6.5.23.0.zip ~/Downloads/adobe-aemfd-linux-pkg-6.0.1360.zip aem65/
+cp ~/Downloads/jdk-11.0.*_linux-x64_bin.tar.gz jdk/
+./aemctl build --aem 6.5          # optional: create builds on first use
+./aemctl create site65 --aem 6.5
+./aemctl create lts1 --aem lts --no-forms
+```
+
+Notes:
+- **Dispatcher**: 6.5/LTS environments reuse the AEMaaCS dispatcher image and `dispatcher/src` config
+  from the SDK build (it fronts the environment's Publish the same way). It needs `./aemctl build --aem sdk`
+  to have run once; without it the environment is created without a dispatcher, with a warning.
+- **Admin password**: `admin` / `admin`, as on a fresh 6.5 quickstart.
+- **Run modes** are fixed when the repository is created, which is why Author and Publish are separate
+  bakes. Sample content (We.Retail) is kept.
+- **ARM hosts**: same limitation as the SDK for Forms native features; AEM 6.5 itself runs on Oracle
+  JDK 11 for aarch64.
+- **New service pack**: drop it in the folder (the old one may stay) and run `./aemctl build --aem 6.5`;
+  new environments get the new tag, existing ones keep theirs.
+
 ## Dispatcher configuration
 
 `dispatcher/src` holds a flexible-mode AEMaaCS dispatcher config (the SDK default, copied from the
@@ -259,8 +342,10 @@ the container applies it the same way the SDK's `docker_run.sh` does, with `AEM_
 ```
 aemctl                       CLI
 aemctl-docker                the same CLI, run inside a container
-docker/base/Dockerfile       Oracle Linux + Oracle JDK 21 + tools, user aem
-docker/aem/Dockerfile        author/publish image (run mode build arg)
+docker/base/Dockerfile       Oracle Linux + Oracle JDK (11 or 21) + tools, user aem
+docker/aem/Dockerfile        SDK author/publish image (run mode build arg)
+docker/aem/Dockerfile.classic AEM 6.5 / LTS unpack + Forms native libraries layers
+docker/aem/bake.sh           installs service pack / Forms in a container; committed as the 6.5/LTS image
 docker/aem/start.sh          container entrypoint (packages, Forms ordering, JVM/debug options)
 docker/aem/forms-native.sh   native OS libraries for the AEM Forms add-on
 docker/dispatcher/Dockerfile SDK dispatcher image + SDK helper scripts
@@ -268,9 +353,10 @@ docker/ui/                   web UI: Dockerfile, server.py (stdlib), index.html
 dispatcher/src/              default dispatcher config (flexible mode)
 templates/docker-compose.yml.tmpl
 scripts/setup-host.sh        host prerequisites for Oracle Linux 8+
-scripts/lib/*.sh             common, ports, registry, sdk/build, health checks
+scripts/lib/*.sh             common, ports, registry, sdk/build, classic (6.5/LTS), health checks
 tests/*.bats                 unit tests (bats tests/)
 sdk/  packages/  jdk/        drop folders: SDK zip + Forms add-on, packages, Oracle JDK (git-ignored)
+aem65/  aemlts/              drop folders: 6.5 / LTS quickstart, license, service pack, Forms (git-ignored)
 envs/                        generated per environment (git-ignored)
 docs/REFERENCE_NOTES.md      notes on the earlier aem-docker repo
 ```
@@ -278,7 +364,7 @@ docs/REFERENCE_NOTES.md      notes on the earlier aem-docker repo
 ## Development
 
 ```bash
-shellcheck -x aemctl scripts/*.sh scripts/lib/*.sh docker/aem/start.sh
+shellcheck -x aemctl scripts/*.sh scripts/lib/*.sh docker/aem/start.sh docker/aem/bake.sh
 bats tests/
 ```
 
