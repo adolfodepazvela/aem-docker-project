@@ -1,12 +1,13 @@
-# aem-base: Oracle Linux + Oracle JDK 21 + tools. Non-root user "aem".
+# aem-base: Oracle Linux + Oracle JDK (21 for the SDK and 6.5 LTS, 11 for AEM 6.5) + tools. Non-root user "aem".
 #
 # Build context (staged by ./aemctl build): jdk/<one Oracle JDK file>
-#   jdk-21.x_linux-<x64|aarch64>_bin.rpm      (preferred, installed with dnf)
-#   jdk-21.x_linux-<x64|aarch64>_bin.tar.gz   (fallback, unpacked to /usr/java)
+#   jdk-<major>.x_linux-<x64|aarch64>_bin.rpm      (preferred, installed with dnf)
+#   jdk-<major>.x_linux-<x64|aarch64>_bin.tar.gz   (fallback, unpacked to /usr/java)
 ARG OL_VERSION=8
 FROM oraclelinux:${OL_VERSION}
 
 ARG JDK_VERSION=21.0.13.0.3
+ARG JDK_MAJOR=21
 ARG JDK_ARCH=x64
 ARG JDK_FILE=jdk-${JDK_VERSION}_linux-${JDK_ARCH}_bin.rpm
 
@@ -15,7 +16,7 @@ LABEL org.opencontainers.image.title="aem-base" \
       com.oracle.jdk.version="${JDK_VERSION}"
 
 ENV LANG=en_US.UTF-8 \
-    JAVA_HOME=/usr/java/jdk-21
+    JAVA_HOME=/usr/java/jdk-${JDK_MAJOR}
 
 COPY jdk/ /tmp/jdk/
 

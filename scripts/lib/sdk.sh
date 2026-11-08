@@ -6,10 +6,15 @@ SDK_DOWNLOAD_HELP="Download the AEM SDK from Adobe Software Distribution:
   (Software type: 'AEM SDK'), then copy the zip, unchanged, into:
     $SDK_DIR/"
 
-JDK_DOWNLOAD_HELP="Download Oracle JDK 21 for Linux (RPM or .tar.gz, matching the Docker engine CPU) from:
-    https://www.oracle.com/java/technologies/downloads/#java21
-  and place it in the repo root or in $AEMCTL_ROOT/jdk/
-  (file name like jdk-21.0.x_linux-x64_bin.rpm / jdk-21.0.x_linux-aarch64_bin.tar.gz)."
+# jdk_download_help MAJOR
+jdk_download_help() {
+  local major="${1:-21}"
+  echo "Download Oracle JDK $major for Linux (RPM or .tar.gz, matching the Docker engine CPU) from:
+    https://www.oracle.com/java/technologies/downloads/#java$major
+  (older releases such as JDK 11: https://www.oracle.com/java/technologies/javase/jdk${major}-archive-downloads.html,
+  free Oracle account needed) and place it in the repo root or in $AEMCTL_ROOT/jdk/
+  (file name like jdk-$major.0.x_linux-x64_bin.rpm / jdk-$major.0.x_linux-aarch64_bin.tar.gz)."
+}
 
 OL_VERSION="${OL_VERSION:-8}"
 CURRENT_FILE="$BUILD_DIR/current.env"
@@ -99,15 +104,17 @@ dispatcher_tools_version() {  # extracted dir
 }
 
 # --- Oracle JDK ------------------------------------------------------------
-# jdk_find ARCH -> prints path to an Oracle JDK 21 RPM or tarball for ARCH (x64|aarch64).
-# Honors JDK_VERSION (exact pin). Prefers RPM over tar.gz for the same version.
+# jdk_find ARCH [MAJOR=21] -> prints path to an Oracle JDK RPM or tarball for ARCH (x64|aarch64).
+# Honors JDK_VERSION (exact pin) when it belongs to MAJOR. Prefers RPM over tar.gz for the same version.
 jdk_find() {
-  local arch="$1" pin="${JDK_VERSION:-}" f v
+  local arch="$1" major="${2:-21}" pin="${JDK_VERSION:-}" f v
+  case "$pin" in "$major"|"$major".*) ;; *) pin="" ;; esac
   {
-    for f in "$AEMCTL_ROOT"/jdk-21*_linux-"$arch"_bin.rpm "$AEMCTL_ROOT"/jdk/jdk-21*_linux-"$arch"_bin.rpm \
-             "$AEMCTL_ROOT"/jdk-21*_linux-"$arch"_bin.tar.gz "$AEMCTL_ROOT"/jdk/jdk-21*_linux-"$arch"_bin.tar.gz; do
+    for f in "$AEMCTL_ROOT"/jdk-"$major"*_linux-"$arch"_bin.rpm "$AEMCTL_ROOT"/jdk/jdk-"$major"*_linux-"$arch"_bin.rpm \
+             "$AEMCTL_ROOT"/jdk-"$major"*_linux-"$arch"_bin.tar.gz "$AEMCTL_ROOT"/jdk/jdk-"$major"*_linux-"$arch"_bin.tar.gz; do
       [ -f "$f" ] || continue
       v="$(jdk_version_of "$f")"
+      [ "${v%%.*}" = "$major" ] || continue
       if [ -n "$pin" ] && [ "$v" != "$pin" ]; then continue; fi
       case "$f" in *.rpm) printf '%s 1 %s\n' "$v" "$f" ;; *) printf '%s 0 %s\n' "$v" "$f" ;; esac
     done
@@ -115,7 +122,7 @@ jdk_find() {
 }
 
 jdk_version_of() {
-  basename "$1" | sed -nE 's/^jdk-(21[0-9.]*)_linux-.*$/\1/p'
+  basename "$1" | sed -nE 's/^jdk-([0-9][0-9.]*)_linux-.*$/\1/p'
 }
 
 # Optional: fetch an Oracle JDK RPM from Oracle's public download site.
@@ -206,9 +213,39 @@ load_current() {
   return 0
 }
 
+# build_base MAJOR -> builds (or reuses) aem-base:jdk<ver>-ol<OL> with Oracle JDK MAJOR.
+# Sets BASE_IMAGE_BUILT and JDK_VERSION_BUILT.
+build_base() {
+  local major="$1" arch jdk jdkver base ctx
+  arch="$(engine_arch)"
+  jdk="$(jdk_find "$arch" "$major")"
+  if [ -z "$jdk" ] && [ "$major" = 21 ]; then
+    jdk="$(jdk_download "$arch" || true)"
+  fi
+  [ -n "$jdk" ] || die "No Oracle JDK $major for linux-$arch found${JDK_VERSION:+ (JDK_VERSION=$JDK_VERSION)}.
+  $(jdk_download_help "$major")"
+  jdkver="$(jdk_version_of "$jdk")"
+  base="aem-base:jdk${jdkver}-ol${OL_VERSION}"
+  log "Using Oracle JDK $jdkver ($(basename "$jdk")) on oraclelinux:$OL_VERSION"
+  if image_exists "$base" && [ "${AEMCTL_REBUILD:-0}" != "1" ]; then
+    ok "base image $base exists"
+  else
+    ctx="$BUILD_DIR/ctx/base"
+    rm -rf "$ctx"; mkdir -p "$ctx/jdk"
+    stage_file "$jdk" "$ctx/jdk/$(basename "$jdk")"
+    log "Building $base"
+    $DOCKER build -t "$base" -f "$AEMCTL_ROOT/docker/base/Dockerfile" \
+      --build-arg OL_VERSION="$OL_VERSION" --build-arg JDK_VERSION="$jdkver" --build-arg JDK_MAJOR="$major" \
+      --build-arg JDK_ARCH="$arch" --build-arg JDK_FILE="$(basename "$jdk")" "$ctx" \
+      || die "Base image build failed"
+  fi
+  $DOCKER run --rm "$base" java -version 2>&1 | sed 's/^/    /' >&2
+  BASE_IMAGE_BUILT="$base"; JDK_VERSION_BUILT="$jdkver"
+}
+
 # build_images [SDK_ZIP] [FORMS=true|false]
 build_images() {
-  local zip dir full short dtv arch jdk jdkver base ctx forms="${2:-true}" far="" fver=""
+  local zip dir full short dtv arch jdkver base ctx forms="${2:-true}" far="" fver=""
   zip="$(sdk_select "${1:-}")"
   full="$(sdk_full_version "$zip")"
   short="$(sdk_short_version "$full")"
@@ -227,28 +264,8 @@ build_images() {
 
   # 1. Base image: Oracle Linux + Oracle JDK 21
   arch="$(engine_arch)"
-  jdk="$(jdk_find "$arch")"
-  if [ -z "$jdk" ]; then
-    jdk="$(jdk_download "$arch" || true)"
-    [ -n "$jdk" ] || die "No Oracle JDK 21 for linux-$arch found${JDK_VERSION:+ (pinned JDK_VERSION=$JDK_VERSION)}.
-  $JDK_DOWNLOAD_HELP"
-  fi
-  jdkver="$(jdk_version_of "$jdk")"
-  base="aem-base:jdk${jdkver}-ol${OL_VERSION}"
-  log "Using Oracle JDK $jdkver ($(basename "$jdk")) on oraclelinux:$OL_VERSION"
-  if image_exists "$base" && [ "${AEMCTL_REBUILD:-0}" != "1" ]; then
-    ok "base image $base exists"
-  else
-    ctx="$BUILD_DIR/ctx/base"
-    rm -rf "$ctx"; mkdir -p "$ctx/jdk"
-    stage_file "$jdk" "$ctx/jdk/$(basename "$jdk")"
-    log "Building $base"
-    $DOCKER build -t "$base" -f "$AEMCTL_ROOT/docker/base/Dockerfile" \
-      --build-arg OL_VERSION="$OL_VERSION" --build-arg JDK_VERSION="$jdkver" \
-      --build-arg JDK_ARCH="$arch" --build-arg JDK_FILE="$(basename "$jdk")" "$ctx" \
-      || die "Base image build failed"
-  fi
-  $DOCKER run --rm "$base" java -version 2>&1 | sed 's/^/    /' >&2
+  build_base 21
+  base="$BASE_IMAGE_BUILT"; jdkver="$JDK_VERSION_BUILT"
 
   # 2. Author + publish images (one Dockerfile; run mode via build arg)
   ctx="$BUILD_DIR/ctx/aem"
