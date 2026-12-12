@@ -12,6 +12,8 @@
 #
 # Env: AEMCTL_* / JDK_VERSION / OL_VERSION / AEM65_JDK_MAJOR / AEMLTS_JDK_MAJOR / AEM_ADMIN_* are passed through.
 #      AEMCTL_DOCKER_REBUILD=1 rebuilds the tool image first.
+#      AEMCTL_GIT_SSH=1 forwards your ssh-agent; AEMCTL_GIT_CREDENTIALS=FILE mounts a git-credentials file
+#      (both for 'dispatcher deploy' from private repositories).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -58,6 +60,22 @@ done
 opts=(--rm -i -w "$WORKDIR" --security-opt label=disable
       -v "$SOCK:$SOCK" -e AEMCTL_ROOT="$ROOT" -e AEMCTL_HOST_OS="$(uname -s)" -e AEMCTL_HOST_NAME="$(hostname)")
 for d in "${MOUNTS[@]}"; do opts+=(-v "$d:$d"); done
+# Git access for './aemctl-docker dispatcher deploy' (private repositories).
+if [ -n "${AEMCTL_GIT_CREDENTIALS:-}" ] && [ -f "$AEMCTL_GIT_CREDENTIALS" ]; then
+  AEMCTL_GIT_CREDENTIALS="$(cd "$(dirname "$AEMCTL_GIT_CREDENTIALS")" && pwd -P)/$(basename "$AEMCTL_GIT_CREDENTIALS")"
+  opts+=(-v "$AEMCTL_GIT_CREDENTIALS:$AEMCTL_GIT_CREDENTIALS:ro")
+fi
+if [ "${AEMCTL_GIT_SSH:-0}" = 1 ]; then
+  if [ "$(uname -s)" = Linux ]; then
+    [ -S "${SSH_AUTH_SOCK:-}" ] || die "AEMCTL_GIT_SSH=1 but no ssh-agent (SSH_AUTH_SOCK)"
+    opts+=(-v "$SSH_AUTH_SOCK:/run/aemctl/ssh-agent.sock" -e SSH_AUTH_SOCK=/run/aemctl/ssh-agent.sock
+           -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro)
+  else
+    opts+=(-v /run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock -e SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock)
+  fi
+  [ ! -f "$HOME/.ssh/known_hosts" ] || opts+=(-v "$HOME/.ssh/known_hosts:/etc/ssh/ssh_known_hosts:ro")
+  opts+=(-e AEMCTL_GIT_SSH_ACCEPT_NEW=1)
+fi
 [ -t 0 ] && [ -t 1 ] && opts+=(-t)   # TTY for colours and Ctrl-C on 'logs -f' / waits
 
 while IFS='=' read -r var _; do

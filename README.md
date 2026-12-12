@@ -78,7 +78,11 @@ Then open <http://localhost:4502> (admin / admin).
 ./aemctl list                           all environments, ports, state
 ./aemctl logs <name> [author|publish|dispatcher] [-f] [--tail N]
 ./aemctl install <name> <package.zip>   push a package to a running env (author+publish)
+./aemctl dispatcher deploy <name> [--repo URL] [--ref BRANCH|TAG|COMMIT] [--path FOLDER] [--validate-only]
+./aemctl dispatcher rollback <name> [--to RELEASE|original]
+./aemctl dispatcher history <name> [--json]
 ./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]
+            [--git-ssh] [--git-credentials FILE]
 ./aemctl list --json | status <name> --json | info   machine-readable output
 ./aemctl destroy <name> [--keep-data]
 ./aemctl-docker <any aemctl command>      same CLI, run inside a container (host needs only Docker)
@@ -102,7 +106,10 @@ Then open <http://localhost:4502> (admin / admin).
 | `OL_VERSION` | `8` | Oracle Linux major version of the base image (`9` works) |
 | `JDK_VERSION` | newest found | pin an exact Oracle JDK version |
 | `AEMCTL_RUNTIME` | `docker` | `podman` to try Podman |
-| `AEMCTL_SKIP_DISPATCHER_VALIDATE` | `0` | `1` skips `validate.sh` during build |
+| `AEMCTL_SKIP_DISPATCHER_VALIDATE` | `0` | `1` skips `validate.sh` during build and dispatcher deploys |
+| `AEMCTL_DISPATCHER_KEEP` | `5` | dispatcher releases kept per environment (plus the active one) |
+| `AEMCTL_DISPATCHER_VERIFY_TIMEOUT` | `120` | seconds a deployed dispatcher has to answer before rollback |
+| `AEMCTL_GIT_CREDENTIALS` | - | read-only git-credentials file for HTTPS repositories (dispatcher deploys) |
 | `AEMCTL_REBUILD` | `0` | `1` rebuilds the base image too |
 | `AEMCTL_AEM65_DIR` / `AEMCTL_AEMLTS_DIR` | `aem65/` / `aemlts/` | drop folders for AEM 6.5 / 6.5 LTS |
 | `AEM65_JDK_MAJOR` / `AEMLTS_JDK_MAJOR` | `11` / `21` | Oracle JDK major version for 6.5 / LTS images |
@@ -120,7 +127,8 @@ A browser dashboard for the same operations as the CLI: every environment with i
 (links to Author, Publish, Dispatcher), Forms and per-service readiness (auto-refresh); **create**
 (name, **AEM version: SDK / 6.5 / 6.5 LTS**, heap, packages folder, Forms, dispatcher, debug, base port), **start / stop / restart**,
 **logs** (author / publish / dispatcher, auto-refresh), **install package** (upload a zip),
-**destroy** (type the name to confirm, optional keep-data) and **build images** (pick the AEM version).
+**destroy** (type the name to confirm, optional keep-data), **dispatcher config** (deploy from git,
+history, rollback; see [Dispatcher pipeline](#dispatcher-pipeline-deploy-from-git)) and **build images** (pick the AEM version).
 The header shows what is built for each AEM version. Each action runs
 `./aemctl` as a background job; its output streams live and recent jobs are listed under *Activity*.
 
@@ -306,6 +314,72 @@ the container applies it the same way the SDK's `docker_run.sh` does, with `AEM_
 - After editing the config: `./aemctl restart <name>` (or `docker restart aem-<name>-dispatcher`).
 - Do not edit files marked "DO NOT EDIT" (immutable); the validator rejects changes to them.
 
+### Dispatcher pipeline (deploy from git)
+
+Like the Cloud Manager web tier config pipeline, per environment, from the CLI or from the
+**Dispatcher config** button on each environment card in the web UI:
+
+```bash
+# first time: say where the config lives (saved for this environment)
+./aemctl dispatcher deploy myenv --repo git@github.com:org/site.git --ref develop --path dispatcher/src
+# later: the saved repo, branch and folder are reused
+./aemctl dispatcher deploy myenv
+./aemctl dispatcher deploy myenv --ref v1.4.0          # a tag or a commit works too
+./aemctl dispatcher deploy myenv --validate-only       # check a branch without deploying it
+./aemctl dispatcher history myenv
+./aemctl dispatcher rollback myenv                     # previous deployed config
+./aemctl dispatcher rollback myenv --to original       # the folder the env was created with
+```
+
+| Stage | What happens | On failure |
+|---|---|---|
+| 1 Fetch | shallow, sparse checkout of only that folder at that branch/tag/commit | nothing changes |
+| 2 Validate | SDK `validate.sh`: validator, `httpd -t` in the dispatcher image, immutability check | nothing changes |
+| 3 Deploy | the folder becomes release `envs/<name>/dispatcher/releases/<time>-<commit>`; the env's `DISPATCHER_SRC` points at it and only the dispatcher container is recreated | - |
+| 4 Verify | the dispatcher must keep running and answer HTTP | previous config is put back automatically |
+| 5 Record | result, commit, author and message in the history (`envs/registry.json`) | - |
+
+- Author and Publish keep running; the dispatcher is down for a few seconds.
+- If the environment is stopped, the release is *staged* and used on the next start.
+- If Publish is still starting (AEM not answering on 4503 yet), the SDK dispatcher waits for it: the
+  deploy is recorded as deployed but "not verified live".
+- Releases are immutable folders, so rollback is instant; the last 5 are kept (`AEMCTL_DISPATCHER_KEEP`).
+- Validation needs the SDK dispatcher tools from `./aemctl build --aem sdk` (6.5/LTS environments use them too).
+- Repositories: `https://`, `ssh://`, `git@host:org/repo.git`; from the CLI also `file://` or a local folder.
+
+**Private repositories.** The CLI uses your normal git setup (ssh-agent, credential helper). The web
+UI runs in a container, so give it access when you start it (opt-in):
+
+```bash
+ssh-add                                   # load your key in the agent first
+./aemctl ui start --git-ssh               # forwards the ssh-agent; keys never leave the host
+./aemctl ui start --git-credentials ~/.aemctl/git-credentials   # HTTPS token, mounted read-only
+```
+
+The credentials file uses the git format, one URL per line, with no comments. A line can cover one
+repository, an org/group, or a whole host. The most specific line wins, so stacks that deploy from
+different repositories can use different tokens:
+
+```
+https://<user>:<token-A>@github.com/org-a/site-a.git
+https://<user>:<token-B>@github.com/org-b
+https://<user>:<token-C>@github.com
+https://<user>:<token-D>@gitlab.example.com
+```
+
+Here `site-a` uses token A, every other repository under `org-b` uses token B, any other GitHub
+repository uses token C, and GitLab uses token D. A trailing `.git` is optional. Use read-only tokens,
+`chmod 600` the file and keep it out of the repo. After editing it, run
+`./aemctl ui restart --git-credentials FILE` (a single-file mount may not see an editor's new copy).
+
+With SSH, every stack uses the keys loaded in your agent. One key with read access to all the
+repositories works. Separate GitHub deploy keys (one per repository) do not, because GitHub accepts
+the first key offered and then refuses the repository; use HTTPS tokens for that case.
+With `--git-ssh`, `~/.ssh/known_hosts` is used and unknown hosts are trusted on first use
+(stored in `.build/ssh_known_hosts`). For `./aemctl-docker`, set `AEMCTL_GIT_SSH=1` or
+`AEMCTL_GIT_CREDENTIALS=FILE`. The UI has no login: while it holds git credentials, anyone who can
+reach it can fetch from those repositories, so keep it on `127.0.0.1` and prefer a read-only deploy key.
+
 ## Troubleshooting
 
 - **Out of memory / container exits with 137**: lower the heap with `--memory 2g`, or run fewer
@@ -353,7 +427,8 @@ docker/ui/                   web UI: Dockerfile, server.py (stdlib), index.html
 dispatcher/src/              default dispatcher config (flexible mode)
 templates/docker-compose.yml.tmpl
 scripts/setup-host.sh        host prerequisites for Oracle Linux 8+
-scripts/lib/*.sh             common, ports, registry, sdk/build, classic (6.5/LTS), health checks
+scripts/lib/*.sh             common, ports, registry, sdk/build, classic (6.5/LTS), health checks,
+                             dispatcher (config pipeline from git)
 tests/*.bats                 unit tests (bats tests/)
 sdk/  packages/  jdk/        drop folders: SDK zip + Forms add-on, packages, Oracle JDK (git-ignored)
 aem65/  aemlts/              drop folders: 6.5 / LTS quickstart, license, service pack, Forms (git-ignored)

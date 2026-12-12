@@ -33,6 +33,11 @@ SERVICES = ("author", "publish", "dispatcher")
 AEM_VERSIONS = ("sdk", "6.5", "lts")
 MAX_UPLOAD = 2 * 1024 * 1024 * 1024  # 2 GB
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Dispatcher pipeline inputs (same rules as scripts/lib/dispatcher.sh; no local paths from the UI).
+GIT_URL_RE = re.compile(r"^(https://[^\s:]+(:[0-9]+)?/\S+|ssh://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._~/-]+)$")
+GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/+-]{1,200}$")
+GIT_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]{1,300}$")
+RELEASE_RE = re.compile(r"^([0-9]{8}T[0-9]{6}Z-[0-9a-f]{4,40}(-[0-9]+)?|original)$")
 
 # Host-header check (DNS-rebinding guard) when the UI is only meant for this machine.
 LOOPBACK = os.environ.get("UI_HOST_CHECK", "1" if LISTEN in ("127.0.0.1", "localhost", "::1") else "0") == "1"
@@ -223,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(envs)
         if len(r) == 3 and r[0] == "envs" and r[2] == "status":
             return self.send_json(aemctl_json("status", self.name(r[1]), "--json"))
+        if len(r) == 3 and r[0] == "envs" and r[2] == "dispatcher":
+            return self.send_json(aemctl_json("dispatcher", "status", self.name(r[1]), "--json"))
         if len(r) == 3 and r[0] == "envs" and r[2] == "logs":
             name = self.name(r[1])
             svc = (q.get("service") or ["author"])[0]
@@ -267,6 +274,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(start_job("destroy", name, args).to_json(), 202)
             if action == "install":
                 return self.send_json(self.install(name, q).to_json(), 202)
+            if action == "dispatcher-deploy":
+                return self.send_json(start_job("dispatcher", name, self.disp_deploy(name, self.read_json())).to_json(), 202)
+            if action == "dispatcher-rollback":
+                body = self.read_json()
+                args = ["dispatcher", "rollback", name]
+                to = str(body.get("to") or "")
+                if to:
+                    if not RELEASE_RE.match(to):
+                        raise BadRequest("Invalid release id")
+                    args += ["--to", to]
+                return self.send_json(start_job("dispatcher", name, args).to_json(), 202)
         return self.send_error_json(404, "Not found")
 
     # --- actions
@@ -304,6 +322,27 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadRequest("Base port must be a number")
             args += ["--base-port", bp]
         return start_job("create", name, args)
+
+    @staticmethod
+    def disp_deploy(name, b):
+        repo = str(b.get("repo") or "").strip()
+        ref = str(b.get("ref") or "").strip()
+        path = str(b.get("path") or "").strip().strip("/") or "."
+        if path.startswith("./"):
+            path = path[2:] or "."
+        if not GIT_URL_RE.match(repo) or repo.startswith("-") or "::" in repo:
+            raise BadRequest("Repository must look like https://host/org/repo.git, ssh://... or git@host:org/repo.git")
+        if not GIT_REF_RE.match(ref) or ref.startswith(("-", "/")) or ref.endswith("/") or ".." in ref \
+                or "//" in ref or ref.endswith(".lock"):
+            raise BadRequest("Invalid branch, tag or commit")
+        segs = path.split("/")
+        if path != "." and (not GIT_PATH_RE.match(path) or path.startswith("-")
+                            or any(x in ("", ".", "..", ".git") for x in segs)):
+            raise BadRequest("Folder must be a relative path inside the repository, e.g. dispatcher/src")
+        args = ["dispatcher", "deploy", name, "--repo", repo, "--ref", ref, "--path", path]
+        if b.get("validate_only"):
+            args.append("--validate-only")
+        return args
 
     def install(self, name, q):
         fname = os.path.basename((q.get("filename") or [""])[0])

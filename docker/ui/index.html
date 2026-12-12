@@ -91,6 +91,14 @@ input[type=text], input[type=number], select { font: inherit; padding: 7px 9px; 
 .err { color: var(--bad); font-size: 13px; min-height: 1em; }
 .tabs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .tabs button.on { border-color: var(--accent); color: var(--accent); }
+.disp-line { font-size: 12px; color: var(--muted); padding: 0 4px 6px; }
+.disp-line code, table.hist code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+table.hist { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.hist th { text-align: left; font-weight: 550; color: var(--muted); padding: 4px; }
+table.hist td { padding: 5px 4px; border-top: 1px solid var(--line); vertical-align: top; }
+table.hist td.subj { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-wrap { max-height: 280px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.stages { font-size: 12px; color: var(--muted); }
 .toast { position: fixed; bottom: 16px; right: 16px; background: var(--text); color: var(--bg); padding: 10px 14px;
   border-radius: 8px; font-size: 13px; max-width: 420px; opacity: 0; transition: opacity .2s; pointer-events: none; }
 .toast.show { opacity: 1; }
@@ -187,6 +195,36 @@ input[type=text], input[type=number], select { font: inherit; padding: 7px 9px; 
       <div class="err" id="install-err"></div>
     </div>
     <div class="dlg-foot"><button value="cancel" formnovalidate>Cancel</button><button value="ok" class="primary" id="install-ok">Install</button></div>
+  </form>
+</dialog>
+
+<!-- Dispatcher pipeline -->
+<dialog id="dlg-disp">
+  <form method="dialog" id="form-disp">
+    <div class="dlg-head"><h3>Dispatcher config · <span id="disp-name"></span></h3><span id="disp-active" class="meta"></span></div>
+    <div class="dlg-body">
+      <div class="stages">Pipeline: <strong>Fetch</strong> (one folder from git) → <strong>Validate</strong> (SDK validator, httpd -t, immutability check)
+        → <strong>Deploy</strong> (restarts only the dispatcher) → <strong>Verify</strong> (automatic rollback if it does not start).
+        The settings are saved for this environment.</div>
+      <label>Git repository <input type="text" name="repo" placeholder="git@github.com:org/site.git or https://github.com/org/site.git" autocomplete="off" required></label>
+      <div class="row">
+        <label>Branch, tag or commit <input type="text" name="ref" value="main" autocomplete="off" required></label>
+        <label>Dispatcher folder in the repo <input type="text" name="path" value="dispatcher/src" autocomplete="off" required></label>
+      </div>
+      <span class="hint">Private repositories: start the UI with <code>./aemctl ui start --git-ssh</code> (uses your ssh-agent) or
+        <code>--git-credentials FILE</code> (HTTPS token).</span>
+      <div class="err" id="disp-err"></div>
+      <div>
+        <div class="tabs" style="justify-content:space-between;margin-bottom:6px"><strong style="font-size:13px">History</strong>
+          <button type="button" id="disp-original" style="display:none">Roll back to original config</button></div>
+        <div class="hist-wrap"><table class="hist" id="disp-hist"><tr><td class="meta">loading…</td></tr></table></div>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button value="cancel" formnovalidate>Close</button>
+      <button value="validate" id="disp-validate">Validate only</button>
+      <button value="deploy" class="primary" id="disp-deploy">Deploy</button>
+    </div>
   </form>
 </dialog>
 
@@ -297,6 +335,83 @@ function svcRow(env, svc, label, port, st) {
   return `<tr><td>${label}</td><td>${link}</td><td style="text-align:right">${readinessBadge(r)}</td></tr>`;
 }
 
+// ---------- dispatcher pipeline
+const DISP_STATUS = { deployed: "ok", staged: "warn", validated: "ok", "fetch-failed": "bad",
+                      "validation-failed": "bad", "rolled-back": "bad", failed: "bad" };
+function dispEnabled(e) { return !(e.extra && e.extra.dispatcher === false); }
+function shortRepo(r) { return String(r || "").replace(/^(https:\/\/|ssh:\/\/)/, "").replace(/^[^@\/]+@/, "").replace(/\.git$/, ""); }
+function ago(iso) {
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  if (!isFinite(s)) return "";
+  if (s < 90) return "just now";
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+}
+function dispLine(e) {
+  const d = e.dispatcher_deploy;
+  if (!dispEnabled(e) || !d || !d.repo) return "";
+  const last = (d.history || [])[0];
+  const cur = (d.history || []).find(h => h.release && h.release === d.active && (h.status === "deployed" || h.status === "staged"));
+  const what = d.active === "original" || !cur ? "original config"
+    : `<code title="${esc(cur.subject)}">${esc((cur.commit || "").slice(0, 7))}</code> ${esc(ago(cur.time))}`;
+  const warn = last && DISP_STATUS[last.status] === "bad"
+    ? ` · <span class="badge b-bad" title="${esc(last.message)}">last deploy ${esc(last.status)}</span>` : "";
+  return `<div class="disp-line">Config: ${esc(shortRepo(d.repo))} @ ${esc(d.ref)} · ${esc(d.path)} · ${what}${warn}</div>`;
+}
+
+let dispTarget = null, dispState = null;
+async function openDisp(name) {
+  dispTarget = name; dispState = null;
+  const f = $("#form-disp"); f.reset();
+  $("#disp-name").textContent = name; $("#disp-err").textContent = ""; $("#disp-active").textContent = "";
+  $("#disp-hist").innerHTML = `<tr><td class="meta">loading…</td></tr>`;
+  $("#disp-original").style.display = "none";
+  $("#dlg-disp").showModal();
+  try {
+    const d = dispState = await api(`/api/envs/${name}/dispatcher`);
+    if (d.repo) { f.repo.value = d.repo; f.ref.value = d.ref || "main"; f.path.value = d.path || "dispatcher/src"; }
+    $("#disp-active").textContent = `active: ${d.active}`;
+    $("#disp-original").style.display = d.active !== "original" && d.original_src ? "" : "none";
+    renderDispHistory(d);
+  } catch (e) { $("#disp-hist").innerHTML = `<tr><td class="err">${esc(e.message)}</td></tr>`; }
+  if (!f.repo.value) f.repo.focus();
+}
+function renderDispHistory(d) {
+  const busy = (state.envs.find(x => x.name === dispTarget) || {}).job;
+  if (!d.history.length) { $("#disp-hist").innerHTML = `<tr><td class="meta">No deploys yet.</td></tr>`; return; }
+  $("#disp-hist").innerHTML = `<tr><th>When</th><th>Action</th><th>Result</th><th>Commit</th><th></th></tr>` +
+    d.history.map(h => {
+      const active = h.release && h.release === d.active && (h.status === "deployed" || h.status === "staged");
+      const can = h.available && !active && (h.status === "deployed" || h.status === "staged");
+      const btn = active ? badge("active", "ok")
+        : can ? `<button type="button" ${busy ? "disabled" : ""} onclick="dispRollback('${esc(h.release)}')">Roll back</button>` : "";
+      const commit = h.commit ? `<code>${esc(h.commit.slice(0, 7))}</code> ` : "";
+      const tip = [h.ref && `${shortRepo(h.repo)} @ ${h.ref}`, h.author, h.release, h.message].filter(Boolean).join(" · ");
+      return `<tr title="${esc(tip)}"><td>${esc(new Date(h.time).toLocaleString())}</td><td>${esc(h.action)}</td>
+        <td>${badge(h.status, DISP_STATUS[h.status] || "idle")}</td>
+        <td class="subj">${commit}${esc(h.subject || h.message)}</td><td style="text-align:right">${btn}</td></tr>`;
+    }).join("");
+}
+async function dispRollback(to) {
+  try {
+    const j = await api(`/api/envs/${dispTarget}/dispatcher-rollback`, { method: "POST", json: { to } });
+    $("#dlg-disp").close(); refreshEnvs(); refreshJobs(); showJob(j.id);
+  } catch (e) { $("#disp-err").textContent = e.message; }
+}
+$("#disp-original").onclick = () => dispRollback("original");
+$("#form-disp").addEventListener("submit", async ev => {
+  const how = ev.submitter && ev.submitter.value;
+  if (how !== "deploy" && how !== "validate") return;
+  ev.preventDefault();
+  const f = ev.target;
+  const body = { repo: f.repo.value.trim(), ref: f.ref.value.trim(), path: f.path.value.trim(), validate_only: how === "validate" };
+  try {
+    const j = await api(`/api/envs/${dispTarget}/dispatcher-deploy`, { method: "POST", json: body });
+    $("#dlg-disp").close(); refreshEnvs(); refreshJobs(); showJob(j.id);
+  } catch (e) { $("#disp-err").textContent = e.message; }
+});
+
 function renderEnvs() {
   const el = $("#envs");
   if (!state.envs.length) {
@@ -323,12 +438,14 @@ function renderEnvs() {
         ${svcRow(e, "publish", "Publish", p.publish, st)}
         ${svcRow(e, "dispatcher", "Dispatcher", p.dispatcher, st)}
       </table>
+      ${dispLine(e)}
       ${busy}
       <div class="actions">
         ${running ? `<button ${dis} onclick="act('${e.name}','stop')">Stop</button><button ${dis} onclick="act('${e.name}','restart')">Restart</button>`
                   : `<button ${dis} class="primary" onclick="act('${e.name}','start')">Start</button>`}
         <button onclick="openLogs('${e.name}')">Logs</button>
         <button ${dis || (running ? "" : "disabled")} onclick="openInstall('${e.name}')">Install package</button>
+        ${dispEnabled(e) ? `<button ${dis} onclick="openDisp('${e.name}')">Dispatcher config</button>` : ""}
         <button ${dis} class="danger" onclick="openDestroy('${e.name}')">Destroy</button>
       </div>
     </article>`;

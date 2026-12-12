@@ -17,6 +17,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$ROOT/scripts/lib/classic.sh"
 # shellcheck source=scripts/lib/health.sh
 . "$ROOT/scripts/lib/health.sh"
+# shellcheck source=scripts/lib/dispatcher.sh
+. "$ROOT/scripts/lib/dispatcher.sh"
 
 WAIT_TIMEOUT="${AEMCTL_TIMEOUT:-1800}"         # seconds to wait for readiness
 PKG_TIMEOUT="${AEMCTL_PKG_TIMEOUT:-600}"       # extra seconds for packages once bundles are active
@@ -46,7 +48,13 @@ Usage:
   ./aemctl list                           all environments, ports, state
   ./aemctl logs <name> [author|publish|dispatcher] [-f] [--tail N]
   ./aemctl ui [start|stop|status|logs] [--port 9000] [--listen 127.0.0.1]   web UI
+        [--git-ssh] [--git-credentials FILE]   git access for dispatcher deploys from the UI
   ./aemctl install <name> <package.zip>   upload + install a package on author and publish
+  ./aemctl dispatcher deploy <name> [--repo URL] [--ref BRANCH|TAG|COMMIT] [--path FOLDER] [--validate-only]
+                                          dispatcher config pipeline: fetch from git, validate,
+                                          deploy, verify (automatic rollback); settings are saved
+  ./aemctl dispatcher rollback <name> [--to RELEASE|original]
+  ./aemctl dispatcher history <name>      deployed releases and results
   ./aemctl destroy <name> [--keep-data]   remove containers, network, volumes and slot
   ./aemctl help
   ./aemctl-docker <command>               the same CLI, run inside a container (host needs only Docker)
@@ -73,6 +81,17 @@ need_env() {
 
 env_get() {  # name key
   sed -nE "s/^$2=\"?([^\"]*)\"?$/\1/p" "$ENVS_DIR/$1/.env" | tail -n1
+}
+
+env_set() {  # name key value  (rewrites envs/<name>/.env, keeps it private)
+  local f="$ENVS_DIR/$1/.env" tmp
+  tmp="$f.tmp.$$"
+  if grep -q "^$2=" "$f"; then
+    awk -v k="$2" -v v="$3" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$f" > "$tmp"
+  else
+    cat "$f" > "$tmp"; printf '%s=%s\n' "$2" "$3" >> "$tmp"
+  fi
+  chmod 600 "$tmp"; mv -f "$tmp" "$f"
 }
 
 # compose wrapper that enables the dispatcher profile when the env has one.
@@ -590,12 +609,14 @@ UI_CONTAINER="aem-sdk-ui"
 UI_IMAGE="aem-sdk-ui:local"
 
 cmd_ui() {
-  local sub=start port=9000 listen=127.0.0.1
+  local sub=start port=9000 listen=127.0.0.1 gitssh="${AEMCTL_UI_GIT_SSH:-0}" gitcred="${AEMCTL_UI_GIT_CREDENTIALS:-}"
   case "${1:-}" in start|stop|restart|status|logs) sub="$1"; shift ;; esac
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port="${2:-}"; shift 2 ;;
       --listen) listen="${2:-}"; shift 2 ;;
+      --git-ssh) gitssh=1; shift ;;
+      --git-credentials) gitcred="${2:-}"; [ -n "$gitcred" ] || die "--git-credentials needs a file"; shift 2 ;;
       *) die "Unknown option for ui: $1" ;;
     esac
   done
@@ -644,11 +665,37 @@ cmd_ui() {
     # Docker Desktop: publish the port; mkdir lock to match aemctl on the macOS host (no flock there).
     set -- "$@" -p "$listen:$port:$port" -e UI_LISTEN=0.0.0.0 -e AEMCTL_FORCE_MKDIR_LOCK=1
   fi
+  # Git access for dispatcher deploys (opt-in): SSH agent and/or a read-only git-credentials file.
+  if [ "$gitssh" = 1 ]; then
+    if [ "${AEMCTL_HOST_OS:-$(uname -s)}" = "Linux" ]; then
+      [ -S "${SSH_AUTH_SOCK:-}" ] || die "--git-ssh: no SSH agent here (SSH_AUTH_SOCK). Start one: eval \$(ssh-agent); ssh-add"
+      # ssh needs the user to exist in /etc/passwd (the container runs as the invoking user).
+      set -- "$@" -v "$SSH_AUTH_SOCK:/run/aemctl/ssh-agent.sock" -e SSH_AUTH_SOCK=/run/aemctl/ssh-agent.sock \
+        -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro
+    else
+      # Docker Desktop forwards the macOS ssh-agent at this path.
+      set -- "$@" -v /run/host-services/ssh-auth.sock:/run/host-services/ssh-auth.sock \
+        -e SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock
+    fi
+    [ ! -f "$HOME/.ssh/known_hosts" ] || set -- "$@" -v "$HOME/.ssh/known_hosts:/etc/ssh/ssh_known_hosts:ro"
+    set -- "$@" -e AEMCTL_GIT_SSH_ACCEPT_NEW=1
+  fi
+  if [ -n "$gitcred" ]; then
+    [ -f "$gitcred" ] || die "--git-credentials: file not found: $gitcred"
+    gitcred="$(cd "$(dirname "$gitcred")" && pwd -P)/$(basename "$gitcred")"
+    set -- "$@" -v "$gitcred:/run/aemctl/git-credentials:ro" -e AEMCTL_GIT_CREDENTIALS=/run/aemctl/git-credentials
+  fi
   $DOCKER run "$@" "$UI_IMAGE" >/dev/null || die "Could not start the web UI container"
   ok "web UI: $url   (stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
   if [ "$hostcheck" = 0 ]; then
     warn "The UI has no login and listens on $listen: anyone who can reach port $port can control Docker on this host."
+    if [ "$gitssh" = 1 ] || [ -n "$gitcred" ]; then
+      warn "...and can fetch from your git repositories with the credentials given to the UI."
+    fi
   fi
+  [ "$gitssh" = 1 ] && ok "git over SSH: using your ssh-agent (keys stay on the host)"
+  [ -z "$gitcred" ] || ok "git over HTTPS: credentials from $gitcred (read-only)"
+  return 0
 }
 
 # --- main --------------------------------------------------------------------------
@@ -666,6 +713,7 @@ main() {
     ui) cmd_ui "$@" ;;
     logs) cmd_logs "$@" ;;
     install) cmd_install "$@" ;;
+    dispatcher) cmd_dispatcher "$@" ;;
     destroy|rm) cmd_destroy "$@" ;;
     help|-h|--help) usage ;;
     *) usage >&2; die "Unknown command: $cmd" ;;

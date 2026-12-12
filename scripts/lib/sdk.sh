@@ -346,23 +346,25 @@ ensure_dispatcher_src() {
   fi
 }
 
-# validate_dispatcher SDK_DIR CONFIG_DIR  (runs the SDK's validate.sh)
+# validate_dispatcher SDK_DIR CONFIG_DIR [LOG]  (runs the SDK's validate.sh: validator, httpd -t in
+# the dispatcher image, immutability check - the same checks as the Cloud Manager pipeline)
 validate_dispatcher() {
-  local dir="$1" src="$2" out
+  local dir="$1" src="$2" out="${3:-$BUILD_DIR/validate-dispatcher.log}"
   if [ "${AEMCTL_SKIP_DISPATCHER_VALIDATE:-0}" = "1" ]; then
     warn "Skipping dispatcher config validation (AEMCTL_SKIP_DISPATCHER_VALIDATE=1)"
     return 0
   fi
   log "Validating dispatcher config $src with the SDK validate.sh"
-  out="$BUILD_DIR/validate-dispatcher.log"
+  mkdir -p "$(dirname "$out")"
   # Point bin/validator at the binary for the OS running this build (host or UI container).
   _link_validator "$dir/dispatcher-tools/bin"
   # validate.sh writes a ./cache folder, so run it from the build dir.
   if (cd "$dir" && PATH="$PATH" ./dispatcher-tools/bin/validate.sh "$src") >"$out" 2>&1; then
+    grep -E '^Phase [0-9]+ finished' "$out" | sed 's/^/      /' >&2 || true
     ok "dispatcher config is valid (log: $out)"
   else
-    tail -n 30 "$out" >&2
+    tail -n 40 "$out" >&2
     die "Dispatcher config validation failed (full log: $out).
-  Fix dispatcher/src, or set AEMCTL_SKIP_DISPATCHER_VALIDATE=1 to bypass."
+  Fix the dispatcher config, or set AEMCTL_SKIP_DISPATCHER_VALIDATE=1 to bypass."
   fi
 }
