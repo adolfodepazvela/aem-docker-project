@@ -7,6 +7,7 @@ setup() {
   export AEMCTL_ENVS_DIR="$BATS_TEST_TMPDIR/envs"
   export AEMCTL_BUILD_DIR="$BATS_TEST_TMPDIR/build"
   export AEMCTL_NO_CONTAINER_PORTS=1 AEMCTL_LISTEN_CMD=true
+  export AEMCTL_TLS_DIR="$BATS_TEST_TMPDIR/tls"
   unset DOCKER AEMCTL_IN_CONTAINER AEMCTL_HOSTS_FILE_RO
   # shellcheck source=/dev/null
   . "$ROOT/scripts/lib/common.sh"
@@ -37,15 +38,43 @@ mkenv() {  # mkenv NAME DISPATCHER(true|false)
   [[ "$output" != *" aem-qa-dispatcher"* ]]
 }
 
-@test "proxy config routes each name and keeps the Host header" {
+@test "Traefik routes each name over https to its container and keeps the Host header" {
   mkenv dev true
-  run domains_nginx_conf "$(domains_routes)"
+  run domains_traefik_conf "$(domains_routes)"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"server_name author.dev.local;"* ]]
-  [[ "$output" == *'set $upstream aem-dev-author:4502;'* ]]
-  [[ "$output" == *'proxy_set_header Host $host;'* ]]
-  [[ "$output" == *"resolver 127.0.0.11"* ]]
-  [[ "$output" == *"listen 80 default_server;"* ]]
+  [[ "$output" == *'rule: "Host(`author.dev.local`)"'* ]]
+  [[ "$output" == *'- url: "http://aem-dev-author:4502"'* ]]
+  [[ "$output" == *"passHostHeader: true"* ]]
+  [[ "$output" == *"entryPoints: [websecure]"* ]]
+  [[ "$output" == *"service: api@internal"* ]]     # traefik.local dashboard
+  [[ "$output" == *"certFile: /certs/local.crt"* ]]
+  # Valid YAML with the expected routers.
+  if command -v python3 >/dev/null && python3 -c 'import yaml' 2>/dev/null; then
+    python3 -c 'import sys, yaml; d = yaml.safe_load(sys.stdin); assert "author-dev-local" in d["http"]["routers"]' <<<"$output"
+  fi
+}
+
+@test "local CA is limited to .local names and signs one certificate for all names" {
+  command -v openssl >/dev/null || skip "openssl not installed"
+  tls_leaf_ensure author.dev.local dev.local traefik.local
+  [ "$(stat -f %Lp "$AEMCTL_TLS_DIR/ca.key" 2>/dev/null || stat -c %a "$AEMCTL_TLS_DIR/ca.key")" = 600 ]
+  [ "$(stat -f %Lp "$AEMCTL_TLS_DIR/leaf/local.key" 2>/dev/null || stat -c %a "$AEMCTL_TLS_DIR/leaf/local.key")" = 600 ]
+  openssl x509 -in "$AEMCTL_TLS_DIR/ca.crt" -noout -text | grep -A2 "Name Constraints" | grep -q "DNS:local"
+  openssl verify -CAfile "$AEMCTL_TLS_DIR/ca.crt" "$AEMCTL_TLS_DIR/leaf/local.crt"
+  openssl x509 -in "$AEMCTL_TLS_DIR/leaf/local.crt" -noout -text | grep -q "DNS:author.dev.local, DNS:dev.local, DNS:traefik.local"
+  # Same names: kept. New names: renewed by the same CA.
+  local before; before="$(openssl x509 -in "$AEMCTL_TLS_DIR/leaf/local.crt" -noout -serial)"
+  tls_leaf_ensure dev.local traefik.local author.dev.local
+  [ "$(openssl x509 -in "$AEMCTL_TLS_DIR/leaf/local.crt" -noout -serial)" = "$before" ]
+  tls_leaf_ensure author.dev.local dev.local traefik.local qa.local
+  [ "$(openssl x509 -in "$AEMCTL_TLS_DIR/leaf/local.crt" -noout -serial)" != "$before" ]
+  openssl x509 -in "$AEMCTL_TLS_DIR/leaf/local.crt" -noout -text | grep -q "DNS:qa.local"
+  # A certificate for a name outside .local is refused by the CA's name constraint.
+  printf 'subjectAltName = DNS:www.example.com\n' > "$BATS_TEST_TMPDIR/bad.ext"
+  openssl req -new -newkey rsa:2048 -nodes -keyout "$BATS_TEST_TMPDIR/bad.key" -out "$BATS_TEST_TMPDIR/bad.csr" -subj /CN=www.example.com 2>/dev/null
+  openssl x509 -req -in "$BATS_TEST_TMPDIR/bad.csr" -CA "$AEMCTL_TLS_DIR/ca.crt" -CAkey "$AEMCTL_TLS_DIR/ca.key" \
+    -set_serial 7 -days 1 -extfile "$BATS_TEST_TMPDIR/bad.ext" -out "$BATS_TEST_TMPDIR/bad.crt" 2>/dev/null
+  ! openssl verify -CAfile "$AEMCTL_TLS_DIR/ca.crt" "$BATS_TEST_TMPDIR/bad.crt" 2>/dev/null
 }
 
 @test "hosts block is added, replaced and removed without touching other lines" {
@@ -91,6 +120,10 @@ mkenv() {  # mkenv NAME DISPATCHER(true|false)
   run domains_status_json
   [ "$status" -eq 0 ]
   [ "$(jq -r '.enabled' <<<"$output")" = true ]
-  [ "$(jq -r '.names[] | select(.host == "author.dev.local") | .url' <<<"$output")" = "http://author.dev.local:8081" ]
+  echo 8443 > "$(proxy_dir)/https-port"
+  run domains_status_json
+  [ "$(jq -r '.names[] | select(.host == "author.dev.local") | .url' <<<"$output")" = "https://author.dev.local:8443" ]
+  [ "$(jq -r '.names[] | select(.host == "traefik.local") | .target' <<<"$output")" = "Traefik dashboard" ]
+  [ "$(jq -r '.https.trust_command' <<<"$output")" = "./aemctl domains trust" ]
   [ "$(jq -r '.hosts_in_sync' <<<"$output")" = false ]
 }

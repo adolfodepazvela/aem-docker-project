@@ -64,9 +64,11 @@ Usage:
                                           deploy, verify (automatic rollback); settings are saved
   ./aemctl dispatcher rollback <name> [--to RELEASE|original]
   ./aemctl dispatcher history <name>      deployed releases and results
-  ./aemctl domains on [--port 80] | off | sync | status   local names: author.<name>.local,
-                                          publish.<name>.local, <name>.local (dispatcher), via a
-                                          proxy on 127.0.0.1 and /etc/hosts (sync asks for sudo)
+  ./aemctl domains on [--port 80] [--https-port 443] | off | sync | status
+                                          https://author.<name>.local, publish.<name>.local,
+                                          <name>.local (dispatcher), traefik.local: a Traefik load
+                                          balancer on 127.0.0.1 and /etc/hosts (sync asks for sudo)
+  ./aemctl domains trust|untrust          trust the local HTTPS certificate authority (once)
   ./aemctl faas up [--port 8080] | stop | delete | status | password   one shared OpenFaaS (k3d)
   ./aemctl faas deploy [--repo URL] [--ref REF] [--path FOLDER] [--file stack.yml] [--build-only]
                                           functions from git: build, deploy, verify (rollback)

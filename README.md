@@ -84,7 +84,8 @@ Then open <http://localhost:4502> (admin / admin).
 ./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]
             [--git-ssh] [--git-credentials FILE]
 ./aemctl ui auth google|allow|deny|status|off            Google sign-in for the web UI
-./aemctl domains on [--port 80] | off | sync | status    local names: <env>.local etc.
+./aemctl domains on [--port 80] [--https-port 443] | off | sync | trust | untrust | status
+                                                         https://<env>.local etc. (Traefik)
 ./aemctl faas up [--port 8080] | stop | delete | status | password   one shared OpenFaaS
 ./aemctl faas deploy [--repo URL] [--ref REF] [--path FOLDER] [--file stack.yml] [--build]
 ./aemctl faas remove <function> | logs <function>
@@ -135,7 +136,7 @@ A browser dashboard for the same operations as the CLI: every environment with i
 **logs** (author / publish / dispatcher, auto-refresh), **install package** (upload a zip),
 **destroy** (type the name to confirm, optional keep-data), **dispatcher config** (deploy from git,
 history, rollback; see [Dispatcher pipeline](#dispatcher-pipeline-deploy-from-git)), **git credentials**
-(HTTPS tokens for private repositories), **local domains** (see [Local domains](#local-domains-envlocal)),
+(HTTPS tokens for private repositories), **local domains** (see [Local domains](#local-domains-envlocal-https)),
 the shared **OpenFaaS** panel (see [OpenFaaS](#openfaas-one-for-all-environments)) and **build images** (pick the AEM version).
 The header shows what is built for each AEM version. Each action runs
 `./aemctl` as a background job; its output streams live and recent jobs are listed under *Activity*.
@@ -195,33 +196,49 @@ The configuration, including the client secret and the key that signs session co
 `.secrets/ui-auth.json` (mode 600, git-ignored). Sessions last 12 hours (`--session-hours`). Every
 signed-in user has full access; there are no roles.
 
-## Local domains (`<env>.local`)
+## Local domains (`<env>.local`, HTTPS)
 
-Open the environments by name instead of port numbers:
+Open the environments by name, over HTTPS, instead of port numbers:
 
 | Name | Goes to |
 |------|---------|
-| `http://author.<env>.local` | author of `<env>` |
-| `http://publish.<env>.local` | publish of `<env>` |
-| `http://<env>.local` | dispatcher of `<env>` (your vhosts see a real host name, as in production) |
-| `http://gateway.openfaas.local` | the shared [OpenFaaS](#openfaas-one-for-all-environments) gateway |
+| `https://author.<env>.local` | author of `<env>` |
+| `https://publish.<env>.local` | publish of `<env>` |
+| `https://<env>.local` | dispatcher of `<env>` (your vhosts see a real host name, as in production) |
+| `https://gateway.openfaas.local` | the shared [OpenFaaS](#openfaas-one-for-all-environments) gateway |
+| `https://traefik.local` | the Traefik dashboard: every route and its state |
 
 ```bash
-./aemctl domains on        # starts the proxy and adds the names to /etc/hosts (asks for sudo)
-./aemctl domains status    # names, and whether /etc/hosts is up to date
+./aemctl domains on        # starts the load balancer, adds the names to /etc/hosts (asks for sudo)
+./aemctl domains trust     # once per computer: trust the local HTTPS certificates (asks for sudo)
+./aemctl domains status    # names, /etc/hosts and HTTPS state
 ./aemctl domains sync      # after creating or destroying environments: update /etc/hosts
-./aemctl domains off       # removes the proxy and the names
+./aemctl domains off       # removes the load balancer and the names (untrust: domains untrust)
 ```
 
-Or in the web UI: **Local domains** in the header (turn on/off, see the names). The environment
-cards then link to the names. The UI cannot edit your computer's `/etc/hosts` (it runs in a
-container); when new names are missing it shows the one command to run: `./aemctl domains sync`.
+Or in the web UI: **Local domains** in the header (turn on/off, the names, and the state of
+`/etc/hosts` and HTTPS). The environment cards then link to the names. The UI cannot change your
+computer (it runs in a container): when names are missing or the certificates are not trusted yet,
+it shows the command to run.
 
-How it works: one small nginx container (`aem-proxy`) listens on `127.0.0.1:80` only, joins each
-environment's network and routes by host name (stopped containers give a clear 503). `/etc/hosts`
-gets a block between `# >>> aemctl domains` markers, with IPv4 and IPv6 entries (avoids slow `.local`
-lookups on macOS); nothing else in the file is changed. Port 80 busy? `./aemctl domains on --port 8081`
-(the names then need `:8081`). The names only work on this computer.
+How it works:
+
+- **Load balancer:** one [Traefik](https://traefik.io) container (`aem-proxy`) on `127.0.0.1:80` and
+  `:443` only. It joins each environment's network and routes by host name; `http://` redirects to
+  `https://`. Its routes come from a file that aemctl rewrites on every change (create, start,
+  destroy, OpenFaaS) and Traefik watches, so nothing restarts; Traefik does not get the Docker
+  socket. A stopped container answers 502/503. Ports busy? `./aemctl domains on --port 8081
+  --https-port 8443` (the names then need `:8443`).
+- **HTTPS:** aemctl keeps a local certificate authority in `.secrets/tls/` (key mode 600, git-ignored,
+  never leaves this computer). A name constraint limits it to `.local` names, so even if the key
+  leaked it could not be used for real websites. It signs one certificate for all the names,
+  renewed by itself when names change or 30 days before it expires (valid 397 days).
+  `./aemctl domains trust` adds the CA to the macOS System keychain or the Linux trust store
+  (Firefox: allow third-party root certificates in its settings, or import `.secrets/tls/ca.crt`).
+  Traefik sends `X-Forwarded-Proto: https`, so AEM builds https links.
+- **Names:** `/etc/hosts` gets a block between `# >>> aemctl domains` markers, with IPv4 and IPv6
+  entries (avoids slow `.local` lookups on macOS); nothing else in the file changes. The names only
+  work on this computer.
 
 ## OpenFaaS (one for all environments)
 
@@ -244,7 +261,7 @@ from git with history, show password).
 | From | Gateway URL |
 |------|-------------|
 | AEM (any environment) | `http://openfaas:31112/function/<name>` (the OpenFaaS node joins every environment's network as `openfaas`) |
-| This computer | `http://127.0.0.1:8080` (UI at `/ui/`; `--port` to change), or `http://gateway.openfaas.local` with local domains on |
+| This computer | `http://127.0.0.1:8080` (UI at `/ui/`; `--port` to change), or `https://gateway.openfaas.local` with local domains on |
 
 **Deploying functions** works like the dispatcher pipeline: **Fetch** one folder of a git repository
 (branch, tag or commit) with a `stack.yml` → **Deploy** the functions → **Verify** they run. If they
@@ -551,7 +568,7 @@ scripts/lib/*.sh             common, ports, registry, sdk/build, classic (6.5/LT
 tests/*.bats                 unit tests (bats tests/)
 tests/test_ui_server.py      web UI sign-in and git credentials tests (python3 -m unittest)
 docker/faas/Dockerfile       aem-faas-tools: k3d, helm, faas-cli (OpenFaaS)
-scripts/lib/domains.sh       local domains: proxy config and /etc/hosts block
+scripts/lib/domains.sh       local domains: Traefik routes, local CA / HTTPS, /etc/hosts block
 scripts/lib/faas.sh          shared OpenFaaS: cluster, install, deploy from git
 scripts/git-credential-file  read-only git credential helper (per repository, org or host)
 .secrets/                    git credentials and sign-in config (created on use, git-ignored)

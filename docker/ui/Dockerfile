@@ -6,7 +6,7 @@ FROM docker:28.4.0-cli
 
 RUN apk add --no-cache bash jq python3 coreutils findutils grep sed gawk util-linux iproute2 \
                        curl unzip tar gzip ncurses \
-                       git openssh-client ca-certificates
+                       git openssh-client ca-certificates openssl
 
 ENV HOME=/tmp \
     UI_PORT=9000 \

@@ -259,10 +259,12 @@ table.creds td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-a
 <dialog id="dlg-domains">
   <div class="dlg-head"><h3>Local domains</h3><span id="dom-state"></span></div>
   <div class="dlg-body">
-    <span class="hint">Open every environment by name: <code>author.&lt;env&gt;.local</code>, <code>publish.&lt;env&gt;.local</code> and
-      <code>&lt;env&gt;.local</code> (dispatcher, so your vhosts see a real host name). A small proxy on this machine
-      (127.0.0.1) routes the names; your computer finds them through <code>/etc/hosts</code>.</span>
+    <span class="hint">Open every environment by name over HTTPS: <code>author.&lt;env&gt;.local</code>, <code>publish.&lt;env&gt;.local</code> and
+      <code>&lt;env&gt;.local</code> (dispatcher, so your vhosts see a real host name); <code>traefik.local</code> shows the routes.
+      A Traefik load balancer on this machine (127.0.0.1) routes the names and redirects http to https; your computer finds them
+      through <code>/etc/hosts</code>. Certificates come from a local certificate authority that only signs <code>.local</code> names.</span>
     <div id="dom-hosts"></div>
+    <div id="dom-tls"></div>
     <div class="hist-wrap"><table class="creds" id="dom-names"><tr><td class="meta">loading…</td></tr></table></div>
   </div>
   <div class="dlg-foot">
@@ -444,7 +446,7 @@ function svcRow(env, svc, label, port, st) {
   const path = svc === "dispatcher" ? "/" : "/aem/start.html";
   const dom = domainFor(env.name, svc);
   const base = dom || `http://${host}:${port}`;
-  const shown = dom ? dom.replace(/^http:\/\//, "") : `${host}:${port}`;
+  const shown = dom ? dom.replace(/^https?:\/\//, "") : `${host}:${port}`;
   const link = container === "running" ? `<a href="${esc(base)}${path}" target="_blank" rel="noopener" title="${esc(host)}:${port}">${esc(shown)}</a>` : `<span class="meta">${esc(shown)}</span>`;
   const r = container === "running" ? (s ? s.readiness : null) : container;
   return `<tr><td>${label}</td><td>${link}</td><td style="text-align:right">${readinessBadge(r)}</td><td class="svc-act">${svcButtons(env, svc, label, container)}</td></tr>`;
@@ -781,12 +783,21 @@ function renderDomains() {
     : `<div class="hint" style="margin-bottom:6px">${badge("/etc/hosts needs updating", "warn")} Your computer does not know the
         newest names yet. Run this once in a terminal in the project folder (it asks for your password, as it edits /etc/hosts):</div>
        <div class="cmd"><code id="dom-cmd">${esc(d.hosts_command)}</code><button type="button" class="mini" id="dom-copy">Copy</button></div>`;
+  const t = d.https || {};
+  $("#dom-tls").innerHTML = !d.enabled ? "" : t.ca_trusted === true
+    ? `<span class="hint">${badge("HTTPS trusted", "ok")}${t.certificate_expires ? ` · certificate renews itself, current one valid until ${esc(t.certificate_expires)}` : ""}</span>`
+    : `<div class="hint" style="margin-bottom:6px">${badge(t.ca_trusted === false ? "HTTPS not trusted yet" : "HTTPS: trust once per computer", "warn")}
+        So browsers show no warning, trust the local certificate authority once: run this in a terminal in the project folder
+        (asks for your password). Skip it if you already did.</div>
+       <div class="cmd"><code>${esc(t.trust_command || "./aemctl domains trust")}</code><button type="button" class="mini" data-copy="${esc(t.trust_command || "./aemctl domains trust")}">Copy</button></div>`;
+  document.querySelectorAll("#dlg-domains [data-copy]").forEach(b => b.onclick = () =>
+    navigator.clipboard.writeText(b.dataset.copy).then(() => toast("Copied"), () => toast("Copy failed")));
   const c = $("#dom-copy");
   if (c) c.onclick = () => navigator.clipboard.writeText(d.hosts_command).then(() => toast("Copied"), () => toast("Copy failed"));
   $("#dom-names").innerHTML = d.names.length
     ? `<tr><th>Name</th><th>Goes to</th></tr>` + d.names.map(n =>
-        `<tr><td>${d.enabled ? `<a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.url.replace(/^http:\/\//, ""))}</a>` : esc(n.host)}</td>
-         <td><code>${esc(n.target)}</code></td></tr>`).join("")
+        `<tr><td>${d.enabled ? `<a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.url.replace(/^https?:\/\//, ""))}</a>` : esc(n.host)}</td>
+         <td>${n.target.startsWith("aem-") || n.target.startsWith("k3d-") ? `<code>${esc(n.target)}</code>` : esc(n.target)}</td></tr>`).join("")
     : `<tr><td class="meta">No environments yet.</td></tr>`;
 }
 async function openDomains() { $("#dlg-domains").showModal(); renderDomains(); await refreshDomains(); renderDomains(); }
@@ -821,7 +832,7 @@ function renderFaas() {
   } else if (f.state === "running") {
     const gw = f.domain_url || f.url;
     body = `<div class="urls">
-        <span>Gateway: <a href="${esc(gw)}/ui/" target="_blank" rel="noopener">${esc(gw.replace(/^http:\/\//, ""))}/ui/</a></span>
+        <span>Gateway: <a href="${esc(gw)}/ui/" target="_blank" rel="noopener">${esc(gw.replace(/^https?:\/\//, ""))}/ui/</a></span>
         <span>From AEM: <code>${esc(f.aem_url)}/function/&lt;name&gt;</code></span>
         <span>User <code>admin</code> · <a href="#" id="faas-pw">show password</a></span>
       </div>`;
