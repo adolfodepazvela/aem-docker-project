@@ -14,6 +14,7 @@
 #
 # Git credentials: whatever git/ssh use on this machine (SSH agent, credential helper).
 #   AEMCTL_GIT_CREDENTIALS=FILE  read-only git-credentials file: https://user:token@host[/org[/repo.git]]
+#                                (default: .secrets/git-credentials, managed in the web UI)
 #                                lines, most specific wins (see scripts/git-credential-file)
 #   AEMCTL_GIT_SSH_ACCEPT_NEW=1  trust new SSH host keys on first use (set in the web UI container)
 #   AEMCTL_GIT_ALLOW_PROTOCOL    git transports allowed (default https:ssh:file)
@@ -77,6 +78,10 @@ _disp_git_env() {
 }
 
 _disp_git() {
+  # Default: the file managed in the web UI (Git credentials), if there is one.
+  if [ -z "${AEMCTL_GIT_CREDENTIALS:-}" ] && [ -f "$AEMCTL_ROOT/.secrets/git-credentials" ]; then
+    AEMCTL_GIT_CREDENTIALS="$AEMCTL_ROOT/.secrets/git-credentials"
+  fi
   if [ -n "${AEMCTL_GIT_CREDENTIALS:-}" ]; then
     export AEMCTL_GIT_CREDENTIALS
     # Read-only helper: answers "get" from the file (per repository, then per host), never writes.

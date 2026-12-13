@@ -44,6 +44,8 @@ main { padding: 20px 24px 40px; max-width: 1400px; margin: 0 auto; }
 table.svc { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.svc td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: middle; }
 table.svc td:first-child { width: 90px; font-weight: 550; }
+table.svc td.svc-act { width: 1%; white-space: nowrap; text-align: right; padding-left: 8px; }
+button.mini { padding: 1px 7px; font-size: 12px; line-height: 18px; border-radius: 5px; margin-left: 3px; }
 .badge { display: inline-block; font-size: 12px; font-weight: 550; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
 .b-ok { color: var(--ok); background: var(--ok-bg); }
 .b-warn { color: var(--warn); background: var(--warn-bg); }
@@ -99,6 +101,14 @@ table.hist td { padding: 5px 4px; border-top: 1px solid var(--line); vertical-al
 table.hist td.subj { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hist-wrap { max-height: 280px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
 .stages { font-size: 12px; color: var(--muted); }
+[hidden] { display: none !important; }
+.who { font-size: 12px; color: var(--muted); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job .by { font-size: 12px; color: var(--muted); white-space: nowrap; }
+input[type=password] { font: inherit; padding: 7px 9px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); }
+table.creds { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.creds th { text-align: left; font-weight: 550; color: var(--muted); padding: 4px; font-size: 12px; }
+table.creds td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: middle; word-break: break-all; }
 .toast { position: fixed; bottom: 16px; right: 16px; background: var(--text); color: var(--bg); padding: 10px 14px;
   border-radius: 8px; font-size: 13px; max-width: 420px; opacity: 0; transition: opacity .2s; pointer-events: none; }
 .toast.show { opacity: 1; }
@@ -116,7 +126,10 @@ table.hist td.subj { max-width: 260px; overflow: hidden; text-overflow: ellipsis
     <div class="chips" id="info"><span class="chip">loading…</span></div>
   </div>
   <div class="actions">
+    <span class="who" id="who" hidden></span>
+    <button id="btn-logout" hidden>Sign out</button>
     <button id="btn-theme" title="Toggle theme">◐</button>
+    <button id="btn-creds">Git credentials</button>
     <button id="btn-build">Build images</button>
     <button id="btn-new" class="primary">New environment</button>
   </div>
@@ -211,8 +224,8 @@ table.hist td.subj { max-width: 260px; overflow: hidden; text-overflow: ellipsis
         <label>Branch, tag or commit <input type="text" name="ref" value="main" autocomplete="off" required></label>
         <label>Dispatcher folder in the repo <input type="text" name="path" value="dispatcher/src" autocomplete="off" required></label>
       </div>
-      <span class="hint">Private repositories: start the UI with <code>./aemctl ui start --git-ssh</code> (uses your ssh-agent) or
-        <code>--git-credentials FILE</code> (HTTPS token).</span>
+      <span class="hint">Private repositories: HTTPS, add a token in <a href="#" onclick="openCreds();return false">Git credentials</a>;
+        SSH, start the UI with <code>./aemctl ui start --git-ssh</code> (uses your ssh-agent).</span>
       <div class="err" id="disp-err"></div>
       <div>
         <div class="tabs" style="justify-content:space-between;margin-bottom:6px"><strong style="font-size:13px">History</strong>
@@ -224,6 +237,34 @@ table.hist td.subj { max-width: 260px; overflow: hidden; text-overflow: ellipsis
       <button value="cancel" formnovalidate>Close</button>
       <button value="validate" id="disp-validate">Validate only</button>
       <button value="deploy" class="primary" id="disp-deploy">Deploy</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Git credentials -->
+<dialog id="dlg-creds">
+  <form method="dialog" id="form-creds">
+    <div class="dlg-head"><h3>Git credentials</h3><span class="meta" id="creds-file"></span></div>
+    <div class="dlg-body">
+      <span class="hint">Tokens for private repositories over HTTPS, used by the dispatcher pipeline of every
+        environment. A token can cover one repository, an org/group, or a whole host; the most specific one wins.
+        Tokens are stored on this machine (mode 600) and are never shown again. Use read-only tokens.
+        SSH repositories use your ssh-agent instead (<code>./aemctl ui start --git-ssh</code>).</span>
+      <div class="hist-wrap"><table class="creds" id="creds-list"><tr><td class="meta">loading…</td></tr></table></div>
+      <div id="creds-add">
+        <label>Repository, org or host <input type="text" name="scope" placeholder="github.com/org/site.git · github.com/org · github.com" autocomplete="off" required></label>
+        <div class="row" style="margin-top:12px">
+          <label>User name <input type="text" name="username" placeholder="your git user name" autocomplete="off" required></label>
+          <label>Token <input type="password" name="token" autocomplete="new-password" required></label>
+        </div>
+        <span class="hint">GitHub: a fine-grained token with "Contents: read-only". GitLab: a deploy token or a token
+          with read_repository. Bitbucket: an app password with repository read. Saving again for the same scope replaces it.</span>
+      </div>
+      <div class="err" id="creds-err"></div>
+    </div>
+    <div class="dlg-foot">
+      <button value="cancel" formnovalidate>Close</button>
+      <button value="save" class="primary" id="creds-save">Save token</button>
     </div>
   </form>
 </dialog>
@@ -275,6 +316,7 @@ async function api(path, opts = {}) {
   const o = { ...opts, headers: { "X-Requested-With": "aemctl-ui", ...(opts.headers || {}) } };
   if (o.json !== undefined) { o.body = JSON.stringify(o.json); o.headers["Content-Type"] = "application/json"; delete o.json; }
   const r = await fetch(path, o);
+  if (r.status === 401) { location.href = "/auth/login?next=" + encodeURIComponent(location.pathname); throw new Error("Sign in required"); }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
   return data;
@@ -324,15 +366,23 @@ function renderInfo() {
   $("#info").innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join("");
 }
 
+function svcButtons(env, svc, label, container) {
+  const dis = env.job ? "disabled" : "";
+  const b = (action, icon, verb) =>
+    `<button class="mini" ${dis} title="${verb} ${label}" aria-label="${verb} ${label}" onclick="act('${env.name}','${action}','${svc}')">${icon}</button>`;
+  return container === "running"
+    ? b("restart", "&#8635;", "Restart") + b("stop", "&#9632;", "Stop")
+    : b("start", "&#9654;", "Start");
+}
 function svcRow(env, svc, label, port, st) {
   const s = (st && st.services || []).find(x => x.service === svc);
   const disabled = svc === "dispatcher" && env.extra && env.extra.dispatcher === false;
-  if (disabled) return `<tr><td>${label}</td><td class="meta" colspan="2">disabled</td></tr>`;
+  if (disabled) return `<tr><td>${label}</td><td class="meta" colspan="3">disabled</td></tr>`;
   const container = (env.containers || {})[svc] || "?";
   const path = svc === "dispatcher" ? "/" : "/aem/start.html";
   const link = container === "running" ? `<a href="http://${host}:${port}${path}" target="_blank" rel="noopener">${esc(host)}:${port}</a>` : `<span class="meta">${esc(host)}:${port}</span>`;
   const r = container === "running" ? (s ? s.readiness : null) : container;
-  return `<tr><td>${label}</td><td>${link}</td><td style="text-align:right">${readinessBadge(r)}</td></tr>`;
+  return `<tr><td>${label}</td><td>${link}</td><td style="text-align:right">${readinessBadge(r)}</td><td class="svc-act">${svcButtons(env, svc, label, container)}</td></tr>`;
 }
 
 // ---------- dispatcher pipeline
@@ -458,7 +508,8 @@ function renderJobs() {
   el.innerHTML = state.jobs.slice(0, 12).map(j => {
     const k = j.status === "ok" ? "ok" : j.status === "failed" ? "bad" : "warn";
     const when = new Date(j.started * 1000).toLocaleTimeString();
-    return `<div class="job" onclick="showJob('${j.id}')">${badge(j.status, k)}<code>${esc(j.command)}</code><span class="meta">${when}</span></div>`;
+    const by = j.user ? `<span class="by" title="started by">${esc(j.user)}</span>` : "";
+    return `<div class="job" onclick="showJob('${j.id}')">${badge(j.status, k)}<code>${esc(j.command)}</code>${by}<span class="meta">${when}</span></div>`;
   }).join("");
 }
 
@@ -508,8 +559,8 @@ async function showJob(id) {
 }
 $("#job-close").onclick = () => { clearTimeout(jobTimer); $("#dlg-job").close(); };
 
-async function act(name, action) {
-  try { const j = await api(`/api/envs/${name}/${action}`, { method: "POST", json: {} }); refreshEnvs(); refreshJobs(); showJob(j.id); }
+async function act(name, action, service) {
+  try { const j = await api(`/api/envs/${name}/${action}`, { method: "POST", json: service ? { service } : {} }); refreshEnvs(); refreshJobs(); showJob(j.id); }
   catch (e) { toast(e.message); }
 }
 
@@ -639,7 +690,65 @@ $("#logs-tabs").onclick = e => {
 $("#logs-auto").onchange = () => { if ($("#logs-auto").checked) loadLogs(); else clearTimeout(logsTimer); };
 $("#logs-close").onclick = () => { clearTimeout(logsTimer); $("#dlg-logs").close(); };
 
+// ---------- signed-in user
+async function refreshMe() {
+  try {
+    const me = await api("/api/me");
+    if (me.auth) {
+      $("#who").textContent = me.email || ""; $("#who").title = `Signed in as ${me.email}`;
+      $("#who").hidden = false; $("#btn-logout").hidden = false;
+    }
+  } catch (e) {}
+}
+$("#btn-logout").onclick = async () => {
+  try { await fetch("/auth/logout", { method: "POST", headers: { "X-Requested-With": "aemctl-ui" } }); } catch (e) {}
+  location.href = "/auth/signed-out";
+};
+
+// ---------- git credentials
+async function loadCreds() {
+  const c = await api("/api/git-credentials");
+  $("#creds-file").textContent = c.read_only ? `read-only: ${c.file}` : "";
+  $("#creds-add").hidden = c.read_only; $("#creds-save").hidden = c.read_only;
+  $("#creds-list").innerHTML = c.entries.length
+    ? `<tr><th>Repository, org or host</th><th>User</th><th></th></tr>` + c.entries.map(e =>
+        `<tr><td><code>${esc(e.scope)}</code></td><td>${esc(e.username)}</td><td style="text-align:right">${c.read_only ? "" :
+          `<button type="button" class="mini danger" data-scope="${esc(e.scope)}">Remove</button>`}</td></tr>`).join("")
+    : `<tr><td class="meta">No tokens yet. Public repositories need none.</td></tr>`;
+}
+async function openCreds() {
+  if ($("#dlg-disp").open) $("#dlg-disp").close();
+  $("#form-creds").reset(); $("#creds-err").textContent = "";
+  $("#dlg-creds").showModal();
+  try { await loadCreds(); } catch (e) { $("#creds-err").textContent = e.message; }
+}
+$("#btn-creds").onclick = openCreds;
+$("#creds-list").onclick = async e => {
+  const b = e.target.closest("button[data-scope]"); if (!b) return;
+  if (!confirmRemove(b)) return;
+  try { await api("/api/git-credentials/delete", { method: "POST", json: { scope: b.dataset.scope } }); await loadCreds(); toast("Token removed"); }
+  catch (err) { $("#creds-err").textContent = err.message; }
+};
+// Two clicks instead of a browser confirm() dialog.
+function confirmRemove(b) {
+  if (b.dataset.armed) return true;
+  b.dataset.armed = "1"; b.textContent = "Click to confirm";
+  setTimeout(() => { delete b.dataset.armed; b.textContent = "Remove"; }, 3000);
+  return false;
+}
+$("#form-creds").addEventListener("submit", async ev => {
+  if (ev.submitter && ev.submitter.value !== "save") return;
+  ev.preventDefault();
+  const f = ev.target;
+  $("#creds-err").textContent = "";
+  try {
+    await api("/api/git-credentials", { method: "POST", json: { scope: f.scope.value, username: f.username.value, token: f.token.value } });
+    f.reset(); await loadCreds(); toast("Token saved");
+  } catch (err) { $("#creds-err").textContent = err.message; }
+});
+
 // ---------- start
+refreshMe();
 refreshInfo();
 // First env list, then readiness right away (so the page does not show "…" for 15 s).
 refreshEnvs().then(() => { refreshJobs(); statusLoop(); setTimeout(loop, 5000); });

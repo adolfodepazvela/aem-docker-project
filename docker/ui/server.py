@@ -9,7 +9,11 @@ Env:
   UI_LISTEN        bind address (default 127.0.0.1)
   UI_PORT          port (default 9000)
   UI_PUBLIC_HOSTS  extra Host header names accepted when bound to loopback (comma separated)
+
+Sign-in: Google, when .secrets/ui-auth.json exists (./aemctl ui auth google ...); see auth.py.
+Git HTTPS credentials: managed in the UI, stored in .secrets/git-credentials; see gitcreds.py.
 """
+import html
 import json
 import os
 import re
@@ -19,7 +23,10 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
+
+from auth import Auth, AuthError
+from gitcreds import CredError, GitCreds
 
 ROOT = os.path.realpath(os.environ.get("AEMCTL_ROOT", os.path.join(os.path.dirname(__file__), "..", "..")))
 AEMCTL = os.path.join(ROOT, "aemctl")
@@ -44,6 +51,10 @@ LOOPBACK = os.environ.get("UI_HOST_CHECK", "1" if LISTEN in ("127.0.0.1", "local
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"} | {
     h.strip() for h in os.environ.get("UI_PUBLIC_HOSTS", "").split(",") if h.strip()}
 
+AUTH = Auth(os.path.join(ROOT, ".secrets", "ui-auth.json"))
+CREDS = GitCreds(ROOT)
+REQUEST = threading.local()  # .user of the request being handled (recorded on the jobs it starts)
+
 
 # --------------------------------------------------------------------------- jobs
 class Job:
@@ -53,9 +64,10 @@ class Job:
         self.lines, self.status, self.code = [], "running", None
         self.started, self.ended = time.time(), None
         self.cleanup = cleanup
+        self.user = getattr(REQUEST, "user", None)
 
     def to_json(self, since=0):
-        return {"id": self.id, "kind": self.kind, "env": self.env, "status": self.status,
+        return {"id": self.id, "kind": self.kind, "env": self.env, "status": self.status, "user": self.user,
                 "code": self.code, "started": self.started, "ended": self.ended,
                 "command": "./aemctl " + " ".join(self.args),
                 "lines": self.lines[since:], "next": len(self.lines)}
@@ -85,6 +97,7 @@ def start_job(kind, env, args, cleanup=None):
         for old in sorted(JOBS.values(), key=lambda j: j.started)[:-50]:
             if old.status != "running":
                 JOBS.pop(old.id, None)
+    print(f"job {job.id} by {job.user or 'anonymous'}: ./aemctl {' '.join(args)}", flush=True)
     threading.Thread(target=_run, args=(job,), daemon=True).start()
     return job
 
@@ -184,6 +197,7 @@ class Handler(BaseHTTPRequestHandler):
         return host in ALLOWED_HOSTS
 
     def dispatch(self, method):
+        REQUEST.user = None
         if not self.host_ok():  # DNS-rebinding guard while bound to loopback
             return self.send_error_json(403, "Host not allowed")
         # Custom header = browsers must preflight cross-site requests, which we never allow.
@@ -192,6 +206,23 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         parts = [p for p in url.path.split("/") if p]
         q = parse_qs(url.query)
+        try:
+            auth_on = AUTH.enabled
+        except (AuthError, OSError, ValueError) as e:  # broken config: fail closed
+            print(f"sign-in config error: {e}", flush=True)
+            return self.send_error_json(503, f"Sign-in is misconfigured: {e}")
+        if parts[:1] == ["auth"]:
+            return self.auth_route(method, parts[1:], q, auth_on)
+        if auth_on:
+            if self.req_host() != AUTH.public_host and method == "GET" and parts[:1] != ["api"]:
+                # Same host as the sign-in redirect, so the session cookie is sent back.
+                return self.redirect(AUTH.public_url + self.path)
+            user = AUTH.user(self.headers.get("Cookie"))
+            if not user:
+                if parts[:1] == ["api"]:
+                    return self.send_json({"error": "Sign in required", "login": "/auth/login"}, 401)
+                return self.redirect("/auth/login?next=" + quote(self.path, safe=""))
+            REQUEST.user = user["email"]
         try:
             if method == "GET":
                 return self.get(parts, q)
@@ -204,6 +235,66 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json(500, str(e))
         except subprocess.TimeoutExpired:
             self.send_error_json(504, "aemctl timed out")
+        except CredError as e:
+            self.send_error_json(400, str(e))
+
+    def req_host(self):
+        host = self.headers.get("Host") or ""
+        return host.split("]")[0] + "]" if host.startswith("[") else host.split(":")[0]
+
+    def redirect(self, location, cookies=()):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for c in cookies:
+            self.send_header("Set-Cookie", c)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def auth_page(self, code, title, message, link="/auth/login", link_text="Sign in with Google", cookies=()):
+        body = AUTH_PAGE.format(title=html.escape(title), message=html.escape(message),
+                                link=html.escape(link), link_text=html.escape(link_text)).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        for c in cookies:
+            self.send_header("Set-Cookie", c)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def auth_route(self, method, r, q, auth_on):
+        if not auth_on:
+            return self.redirect("/")
+        if r == ["login"] and method == "GET":
+            if self.req_host() != AUTH.public_host:
+                return self.redirect(AUTH.public_url + self.path)
+            nxt = (q.get("next") or ["/"])[0]
+            try:
+                loc, cookie = AUTH.login_redirect(nxt if nxt.startswith("/") and not nxt.startswith("//") else "/")
+            except AuthError as e:
+                return self.auth_page(503, "Sign-in unavailable", str(e))
+            return self.redirect(loc, [cookie])
+        if r == ["callback"] and method == "GET":
+            try:
+                user, nxt, cookies = AUTH.callback(q, self.headers.get("Cookie"))
+            except AuthError as e:
+                print(f"sign-in refused: {e}", flush=True)
+                return self.auth_page(403, "Sign-in failed", str(e), link_text="Try again")
+            print(f"signed in: {user['email']}", flush=True)
+            return self.redirect(nxt, cookies)
+        if r == ["logout"] and method == "POST":
+            self.send_response(204)
+            self.send_header("Set-Cookie", AUTH.logout_cookie())
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        if r == ["signed-out"] and method == "GET":
+            return self.auth_page(200, "Signed out", "You have signed out of the AEM environments UI.")
+        return self.send_error_json(404, "Not found")
 
     def do_GET(self):
         self.dispatch("GET")
@@ -218,6 +309,10 @@ class Handler(BaseHTTPRequestHandler):
         if parts[0] != "api":
             return self.send_error_json(404, "Not found")
         r = parts[1:]
+        if r == ["me"]:
+            return self.send_json({"auth": AUTH.enabled, "email": REQUEST.user})
+        if r == ["git-credentials"]:
+            return self.send_json(CREDS.list())
         if r == ["info"]:
             return self.send_json(aemctl_json("info"))
         if r == ["envs"]:
@@ -264,10 +359,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(start_job("build", None, args).to_json(), 202)
         if r == ["envs"]:
             return self.send_json(self.create(self.read_json()).to_json(), 202)
+        if r in (["git-credentials"], ["git-credentials", "delete"]):
+            body = self.read_json()
+            if not isinstance(body, dict):
+                raise BadRequest("Expected a JSON object")
+            if r[-1] == "delete":
+                CREDS.delete(str(body.get("scope") or ""))
+                print(f"git credential removed by {REQUEST.user or 'anonymous'}: {body.get('scope')}", flush=True)
+            else:
+                scope = CREDS.set(str(body.get("scope") or ""), str(body.get("username") or ""),
+                                  str(body.get("token") or ""))
+                print(f"git credential saved by {REQUEST.user or 'anonymous'}: {scope}", flush=True)
+            return self.send_json(CREDS.list())
         if len(r) == 3 and r[0] == "envs":
             name, action = self.name(r[1]), r[2]
             if action in ("start", "stop", "restart"):
-                return self.send_json(start_job(action, name, [action, name]).to_json(), 202)
+                body = self.read_json()
+                svc = str((body.get("service") if isinstance(body, dict) else "") or "")
+                if svc and svc not in ("author", "publish", "dispatcher"):
+                    raise BadRequest("Unknown service (author, publish or dispatcher)")
+                return self.send_json(start_job(action, name, [action, name] + ([svc] if svc else [])).to_json(), 202)
             if action == "destroy":
                 body = self.read_json()
                 args = ["destroy", name] + (["--keep-data"] if body.get("keep_data") else [])
@@ -371,14 +482,41 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
 
+AUTH_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · AEM Environments</title>
+<style>
+  body {{ font: 15px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; margin: 0; min-height: 100vh;
+         display: grid; place-items: center; background: #f6f7f9; color: #1d2330; }}
+  main {{ background: #fff; border: 1px solid #dfe3ea; border-radius: 12px; padding: 28px 32px; max-width: 420px; }}
+  h1 {{ font-size: 18px; margin: 0 0 8px; }}
+  p {{ color: #5b6474; margin: 0 0 20px; }}
+  a {{ display: inline-block; background: #2d5bd7; color: #fff; text-decoration: none; padding: 8px 16px;
+       border-radius: 7px; font-weight: 600; }}
+  @media (prefers-color-scheme: dark) {{
+    body {{ background: #14171c; color: #e7eaf0; }} main {{ background: #1c2027; border-color: #2c323c; }}
+    p {{ color: #9aa3b2; }} }}
+</style></head>
+<body><main><h1>{title}</h1><p>{message}</p><a href="{link}">{link_text}</a></main></body></html>
+"""
+
+
 def main():
     if not os.access(AEMCTL, os.X_OK):
         raise SystemExit(f"aemctl not found at {AEMCTL}")
+    if AUTH.enabled:  # raises on a broken config: better not to start than to start open
+        ALLOWED_HOSTS.add(AUTH.public_host)
+        n = len(AUTH.cfg["allowed_emails"]) + len(AUTH.cfg["allowed_domains"])
+        print(f"Google sign-in on, {n} allow-list entries, public URL {AUTH.public_url}", flush=True)
+    else:
+        print("No sign-in (no .secrets/ui-auth.json)", flush=True)
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     print(f"aemctl UI on http://{LISTEN}:{PORT}  (repo {ROOT})", flush=True)
     srv.serve_forever()

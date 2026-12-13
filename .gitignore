@@ -30,3 +30,6 @@ envs/
 .idea/
 .vscode/
 __pycache__/
+
+# --- Secrets: git credentials and sign-in config managed by the web UI / ./aemctl ui auth ---
+.secrets/

@@ -43,12 +43,17 @@ Usage:
         --dispatcher-src DIR  dispatcher config folder (default: ./dispatcher/src)
         --no-debug          disable the JDWP debug ports
         --no-wait           do not wait for readiness
-  ./aemctl start|stop|restart <name>
+  ./aemctl start|stop|restart <name> [author|publish|dispatcher]
   ./aemctl status [<name>]                health of each service + URLs
   ./aemctl list                           all environments, ports, state
   ./aemctl logs <name> [author|publish|dispatcher] [-f] [--tail N]
-  ./aemctl ui [start|stop|status|logs] [--port 9000] [--listen 127.0.0.1]   web UI
+  ./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]   web UI
         [--git-ssh] [--git-credentials FILE]   git access for dispatcher deploys from the UI
+                                          (HTTPS tokens can also be added in the UI: Git credentials)
+  ./aemctl ui auth google --client-id ID --allow EMAIL|DOMAIN [--allow ...] [--url URL]
+        [--client-secret-file FILE] [--session-hours 12]   Google sign-in for the web UI
+  ./aemctl ui auth allow|deny EMAIL|DOMAIN ...   change who may sign in (applies at once)
+  ./aemctl ui auth status|off
   ./aemctl install <name> <package.zip>   upload + install a package on author and publish
   ./aemctl dispatcher deploy <name> [--repo URL] [--ref BRANCH|TAG|COMMIT] [--path FOLDER] [--validate-only]
                                           dispatcher config pipeline: fetch from git, validate,
@@ -378,20 +383,83 @@ print_summary() {
 }
 
 # --- lifecycle -------------------------------------------------------------------
+# Optional second argument: one service (author, publish or dispatcher) instead of the whole stack.
+need_service() {  # name [service]
+  [ -n "${2:-}" ] || return 0
+  case "$2" in
+    author|publish) ;;
+    dispatcher) [ "$(env_get "$1" DISPATCHER_ENABLED)" = "true" ] || die "'$1' has no dispatcher" ;;
+    *) die "Unknown service '$2' (author, publish or dispatcher)" ;;
+  esac
+}
+
+# wait_service NAME SERVICE: wait until one service is ready (or report why it is not).
+wait_service() {
+  local name="$1" svc="$2" start el s last="" pkgs forms flavor pending_at=""
+  pkgs="$(env_get "$name" PACKAGES_DIR)"; forms="$(env_get "$name" FORMS_ENABLED)"; flavor="$(env_flavor "$name")"
+  if [ "$svc" = dispatcher ] && [ "$(ctr_state "$(ctr_name "$name" publish)")" != running ]; then
+    warn "publish is not running: the dispatcher waits for it before serving requests."
+    return 0
+  fi
+  start="$(date +%s)"
+  log "Waiting for $svc of '$name' to be ready (timeout ${WAIT_TIMEOUT}s)"
+  while :; do
+    case "$svc" in
+      author) s="$(aem_service_state "$name" author 4502 "$pkgs" "$forms" "$flavor")" ;;
+      publish) s="$(aem_service_state "$name" publish 4503 "$pkgs" "$forms" "$flavor")" ;;
+      dispatcher) s="$(dispatcher_state "$name")" ;;
+    esac
+    el=$(( $(date +%s) - start ))
+    if [ "$s" != "$last" ] || [ $(( el % 60 )) -lt 10 ]; then
+      printf '  [%s] %s: %s\n' "$(fmt_elapsed "$el")" "$svc" "$s" >&2; last="$s"
+    fi
+    case "$s" in
+      ready) ok "$svc of '$name' is ready after $(fmt_elapsed "$el")"; return 0 ;;
+      missing|stopped) die "$svc container is $s - see ./aemctl logs $name $svc" ;;
+      packages-pending*|forms-pending*)
+        # Bundles are active; give packages/Forms PKG_TIMEOUT more, as for the whole stack.
+        [ -n "$pending_at" ] || pending_at="$el"
+        [ $(( el - pending_at )) -lt "$PKG_TIMEOUT" ] || { warn "$svc is up, but still $s"; return 0; } ;;
+    esac
+    [ "$el" -lt "$WAIT_TIMEOUT" ] || die "$svc of '$name' not ready after $(fmt_elapsed "$el") ($s) - see ./aemctl logs $name $svc"
+    sleep 10
+  done
+}
+
 cmd_start() {
-  need_env "${1:-}"; detect_runtime
+  need_env "${1:-}"; need_service "$1" "${2:-}"; detect_runtime
+  if [ -n "${2:-}" ]; then
+    env_compose "$1" up -d --no-deps "$2"
+    wait_service "$1" "$2"
+    return
+  fi
   env_compose "$1" up -d
   wait_ready "$1" && print_summary "$1"
 }
 
 cmd_stop() {
-  need_env "${1:-}"; detect_runtime
+  need_env "${1:-}"; need_service "$1" "${2:-}"; detect_runtime
+  if [ -n "${2:-}" ]; then
+    env_compose "$1" stop "$2"
+    ok "$2 of '$1' stopped"
+    return
+  fi
   env_compose "$1" stop
   ok "'$1' stopped (data kept in volumes aem-$1-*)"
 }
 
 cmd_restart() {
-  need_env "${1:-}"; detect_runtime
+  need_env "${1:-}"; need_service "$1" "${2:-}"; detect_runtime
+  if [ -n "${2:-}" ]; then
+    # restart does not start a stopped container; up -d does, then restart a running one.
+    if [ "$(ctr_state "$(ctr_name "$1" "$2")")" = running ]; then
+      env_compose "$1" restart "$2"
+    else
+      env_compose "$1" up -d --no-deps "$2"
+    fi
+    wait_service "$1" "$2"
+    return
+  fi
   env_compose "$1" restart
   wait_ready "$1" && print_summary "$1"
 }
@@ -608,8 +676,101 @@ cmd_destroy() {
 UI_CONTAINER="aem-sdk-ui"
 UI_IMAGE="aem-sdk-ui:local"
 
+UI_AUTH_FILE="$ROOT/.secrets/ui-auth.json"
+
+# ./aemctl ui auth google|allow|deny|status|off: Google sign-in for the web UI (.secrets/ui-auth.json).
+cmd_ui_auth() {
+  local sub="${1:-status}"; shift || true
+  local f="$UI_AUTH_FILE" a
+  case "$sub" in
+    google)
+      local id="" secret="" secret_file="" url="" hours="" allow=()
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --client-id) id="${2:-}"; shift 2 ;;
+          --client-secret-file) secret_file="${2:-}"; shift 2 ;;
+          --allow) allow+=("${2:-}"); shift 2 ;;
+          --url) url="${2:-}"; shift 2 ;;
+          --session-hours) hours="${2:-}"; shift 2 ;;
+          *) die "Unknown option for ui auth google: $1" ;;
+        esac
+      done
+      [ -f "$f" ] || [ -n "$id" ] || die "--client-id is required (Google Cloud console > APIs & Services > Credentials)"
+      [ -f "$f" ] || [ ${#allow[@]} -gt 0 ] || die "--allow EMAIL or --allow DOMAIN is required (who may sign in)"
+      if [ -n "$secret_file" ]; then
+        [ -f "$secret_file" ] || die "--client-secret-file: file not found: $secret_file"
+        secret="$(tr -d '\r\n' < "$secret_file")"
+      elif [ -n "${AEMCTL_GOOGLE_CLIENT_SECRET:-}" ]; then
+        secret="$AEMCTL_GOOGLE_CLIENT_SECRET"
+      elif [ ! -f "$f" ] || [ -n "$id" ]; then
+        [ -t 0 ] || die "Give the client secret with --client-secret-file FILE or AEMCTL_GOOGLE_CLIENT_SECRET"
+        printf 'Google OAuth client secret (not shown): ' >&2; IFS= read -rs secret; echo >&2
+      fi
+      [ -n "$secret" ] || [ -f "$f" ] || die "The client secret is required"
+      [ -z "$url" ] || printf '%s' "$url" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]+)?/?$' \
+        || die "--url must look like http://localhost:9000 or https://aem.example.com (no path)"
+      [ -z "$hours" ] || printf '%s' "$hours" | grep -Eq '^[0-9]{1,3}$' || die "--session-hours needs a number"
+      mkdir -p "$(dirname "$f")"; chmod 700 "$(dirname "$f")"
+      local cur='{}' emails='[]' domains='[]' key
+      [ ! -f "$f" ] || cur="$(cat "$f")"
+      for a in "${allow[@]+"${allow[@]}"}"; do
+        case "$a" in
+          *@*@*|'') die "Invalid --allow: $a" ;;
+          ?*@?*) emails="$(jq -c --arg v "$(echo "$a" | tr 'A-Z' 'a-z')" '. + [$v] | unique' <<<"$emails")" ;;
+          *) a="${a#@}"; printf '%s' "$a" | grep -Eq '^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$' || die "Invalid --allow: $a"
+             domains="$(jq -c --arg v "$(echo "$a" | tr 'A-Z' 'a-z')" '. + [$v] | unique' <<<"$domains")" ;;
+        esac
+      done
+      key="$(jq -r '.session_key // empty' <<<"$cur")"
+      [ -n "$key" ] || key="$(head -c 32 /dev/urandom | base64 | tr -d '\n=' | tr '+/' '-_')"
+      ( umask 077
+        jq --arg id "$id" --arg secret "$secret" --arg url "$url" --arg hours "$hours" --arg key "$key" \
+           --argjson emails "$emails" --argjson domains "$domains" '
+          .provider = "google"
+          | (if $id != "" then .client_id = $id else . end)
+          | (if $secret != "" then .client_secret = $secret else . end)
+          | .public_url = (if $url != "" then ($url | rtrimstr("/")) else (.public_url // "http://localhost:9000") end)
+          | (if $hours != "" then .session_hours = ($hours | tonumber) else .session_hours = (.session_hours // 12) end)
+          | .allowed_emails = ((.allowed_emails // []) + $emails | unique)
+          | .allowed_domains = ((.allowed_domains // []) + $domains | unique)
+          | .session_key = $key' <<<"$cur" > "$f.tmp" ) && mv "$f.tmp" "$f" || die "Could not write $f"
+      chmod 600 "$f"
+      ok "Google sign-in configured in $f"
+      ui_auth_status
+      echo "  Restart the UI to apply: ./aemctl ui restart"
+      ;;
+    allow|deny)
+      [ -f "$f" ] || die "Sign-in is not configured. Start with: ./aemctl ui auth google --client-id ... --allow ..."
+      [ $# -gt 0 ] || die "Usage: ./aemctl ui auth $sub EMAIL|DOMAIN ..."
+      local key op; [ "$sub" = allow ] && op='+ [$v] | unique' || op='- [$v]'
+      for a in "$@"; do
+        a="$(echo "$a" | tr 'A-Z' 'a-z')"
+        case "$a" in ?*@?*) key=allowed_emails ;; *) key=allowed_domains; a="${a#@}" ;; esac
+        ( umask 077; jq --arg v "$a" ".$key = ((.$key // []) $op)" "$f" > "$f.tmp" ) && mv "$f.tmp" "$f"
+      done
+      [ "$(jq '(.allowed_emails|length) + (.allowed_domains|length)' "$f")" -gt 0 ] \
+        || warn "Nobody is allowed now: the UI will refuse to start. Add someone with ./aemctl ui auth allow EMAIL"
+      ok "Updated (applies at once, no restart needed)"
+      ui_auth_status ;;
+    status) ui_auth_status ;;
+    off)
+      if [ -f "$f" ]; then rm -f "$f"; ok "Sign-in turned off. Restart the UI: ./aemctl ui restart"; else echo "Sign-in is not configured."; fi ;;
+    *) die "Usage: ./aemctl ui auth google|allow|deny|status|off (see ./aemctl help)" ;;
+  esac
+}
+
+ui_auth_status() {
+  local f="$UI_AUTH_FILE"
+  if [ ! -f "$f" ]; then echo "Sign-in: off (anyone who can reach the UI can use it)"; return 0; fi
+  jq -r '"Sign-in: Google  (client \(.client_id | .[0:12])…)",
+         "  Public URL:   \(.public_url)   (redirect URI to register: \(.public_url)/auth/callback)",
+         "  Allowed:      \(((.allowed_emails // []) + ((.allowed_domains // []) | map("Workspace domain " + .))) | join(", "))",
+         "  Session:      \(.session_hours // 12) h"' "$f"
+}
+
 cmd_ui() {
   local sub=start port=9000 listen=127.0.0.1 gitssh="${AEMCTL_UI_GIT_SSH:-0}" gitcred="${AEMCTL_UI_GIT_CREDENTIALS:-}"
+  [ "${1:-}" != auth ] || { shift; cmd_ui_auth "$@"; return; }
   case "${1:-}" in start|stop|restart|status|logs) sub="$1"; shift ;; esac
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -686,11 +847,14 @@ cmd_ui() {
     set -- "$@" -v "$gitcred:/run/aemctl/git-credentials:ro" -e AEMCTL_GIT_CREDENTIALS=/run/aemctl/git-credentials
   fi
   $DOCKER run "$@" "$UI_IMAGE" >/dev/null || die "Could not start the web UI container"
-  ok "web UI: $url   (stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
-  if [ "$hostcheck" = 0 ]; then
-    warn "The UI has no login and listens on $listen: anyone who can reach port $port can control Docker on this host."
-    if [ "$gitssh" = 1 ] || [ -n "$gitcred" ]; then
-      warn "...and can fetch from your git repositories with the credentials given to the UI."
+  if [ -f "$UI_AUTH_FILE" ]; then
+    url="$(jq -r .public_url "$UI_AUTH_FILE")"
+    ok "web UI: $url   (Google sign-in; stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
+  else
+    ok "web UI: $url   (stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
+    if [ "$hostcheck" = 0 ]; then
+      warn "The UI has no login and listens on $listen: anyone who can reach port $port can control Docker on this host."
+      warn "...and use the git credentials given to the UI. Turn on sign-in: ./aemctl ui auth google (see README)."
     fi
   fi
   [ "$gitssh" = 1 ] && ok "git over SSH: using your ssh-agent (keys stay on the host)"

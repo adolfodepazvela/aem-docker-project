@@ -73,7 +73,7 @@ Then open <http://localhost:4502> (admin / admin).
 ./aemctl build [--aem sdk|6.5|lts] [--sdk <zip>] [--no-forms]   build/refresh images (default sdk)
 ./aemctl create <name> [--aem sdk|6.5|lts] [--packages DIR] [--no-dispatcher] [--no-forms] [--memory 4g]
                        [--base-port PORT] [--dispatcher-src DIR] [--no-debug] [--no-wait]
-./aemctl start|stop|restart <name>
+./aemctl start|stop|restart <name> [author|publish|dispatcher]   # whole stack, or one service
 ./aemctl status [<name>]                health of each service + URLs
 ./aemctl list                           all environments, ports, state
 ./aemctl logs <name> [author|publish|dispatcher] [-f] [--tail N]
@@ -109,7 +109,7 @@ Then open <http://localhost:4502> (admin / admin).
 | `AEMCTL_SKIP_DISPATCHER_VALIDATE` | `0` | `1` skips `validate.sh` during build and dispatcher deploys |
 | `AEMCTL_DISPATCHER_KEEP` | `5` | dispatcher releases kept per environment (plus the active one) |
 | `AEMCTL_DISPATCHER_VERIFY_TIMEOUT` | `120` | seconds a deployed dispatcher has to answer before rollback |
-| `AEMCTL_GIT_CREDENTIALS` | - | read-only git-credentials file for HTTPS repositories (dispatcher deploys) |
+| `AEMCTL_GIT_CREDENTIALS` | `.secrets/git-credentials` | git-credentials file for HTTPS repositories (dispatcher deploys); the default is managed in the web UI |
 | `AEMCTL_REBUILD` | `0` | `1` rebuilds the base image too |
 | `AEMCTL_AEM65_DIR` / `AEMCTL_AEMLTS_DIR` | `aem65/` / `aemlts/` | drop folders for AEM 6.5 / 6.5 LTS |
 | `AEM65_JDK_MAJOR` / `AEMLTS_JDK_MAJOR` | `11` / `21` | Oracle JDK major version for 6.5 / LTS images |
@@ -125,10 +125,12 @@ Then open <http://localhost:4502> (admin / admin).
 
 A browser dashboard for the same operations as the CLI: every environment with its state, ports
 (links to Author, Publish, Dispatcher), Forms and per-service readiness (auto-refresh); **create**
-(name, **AEM version: SDK / 6.5 / 6.5 LTS**, heap, packages folder, Forms, dispatcher, debug, base port), **start / stop / restart**,
+(name, **AEM version: SDK / 6.5 / 6.5 LTS**, heap, packages folder, Forms, dispatcher, debug, base port), **start / stop / restart**
+(the whole environment, or one service with the small buttons on each row),
 **logs** (author / publish / dispatcher, auto-refresh), **install package** (upload a zip),
 **destroy** (type the name to confirm, optional keep-data), **dispatcher config** (deploy from git,
-history, rollback; see [Dispatcher pipeline](#dispatcher-pipeline-deploy-from-git)) and **build images** (pick the AEM version).
+history, rollback; see [Dispatcher pipeline](#dispatcher-pipeline-deploy-from-git)), **git credentials**
+(HTTPS tokens for private repositories) and **build images** (pick the AEM version).
 The header shows what is built for each AEM version. Each action runs
 `./aemctl` as a background job; its output streams live and recent jobs are listed under *Activity*.
 
@@ -136,10 +138,9 @@ How it runs: a small container `aem-sdk-ui` (Docker CLI + Python standard librar
 `docker/ui/`) with the Docker socket and this repo mounted at the same path. On Linux it uses host
 networking (so port allocation sees host ports) and runs as your user. No extra host software needed.
 
-- **No login.** By default it listens on `127.0.0.1` only. `--listen 0.0.0.0` exposes it to the
-  network: anyone who can reach the port can control Docker on the host, so only do that on a
-  trusted network (with a firewall rule). Over SSH use a tunnel instead:
-  `ssh -L 9000:127.0.0.1:9000 user@server`.
+- **No login by default.** It listens on `127.0.0.1` only. Turn on [Google sign-in](#google-sign-in)
+  before you expose it: without it, anyone who can reach the port can control Docker on the host and
+  use the git credentials. Over SSH a tunnel also works: `ssh -L 9000:127.0.0.1:9000 user@server`.
 - Basic browser protections: POSTs need an `X-Requested-With` header (blocks cross-site forms), and on
   `127.0.0.1` requests with a foreign `Host` header are refused (DNS rebinding).
 - Packages folders offered in *New environment* are `packages/` and its sub-folders (e.g.
@@ -147,6 +148,46 @@ networking (so port allocation sees host ports) and runs as your user. No extra 
   with `AEMCTL_UI_MOUNTS="/path/one /path/two" ./aemctl ui`.
 - `./aemctl ui restart` rebuilds the small UI image; the server code is read from the repo, so
   `git pull` + `./aemctl ui restart` updates it.
+
+### Google sign-in
+
+Only the Google accounts you allow can use the UI; everyone else gets "not allowed". Jobs record who
+started them (shown under *Activity* and in `./aemctl ui logs`).
+
+1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials): *APIs & Services >
+   OAuth consent screen* (for a Google Workspace company, choose **Internal**: only your organization
+   can sign in), then *Credentials > Create credentials > OAuth client ID*, type **Web application**.
+   Under *Authorized redirect URIs* add `<URL of the UI>/auth/callback`, for example
+   `http://localhost:9000/auth/callback`.
+2. Configure it (the secret is asked for and not echoed; or use `--client-secret-file FILE`):
+
+   ```bash
+   ./aemctl ui auth google --client-id 1234-abc.apps.googleusercontent.com \
+       --allow alice@example.com --allow example.com --url http://localhost:9000
+   ./aemctl ui restart
+   ```
+
+   `--allow` takes an e-mail address, or a Google Workspace domain (matched on Google's `hd` claim,
+   so a personal Google account that uses a company address is not let in). `--url` is the address
+   people type in the browser (default `http://localhost:9000`); it must match the redirect URI.
+3. Manage it later, without a restart:
+
+   ```bash
+   ./aemctl ui auth allow bob@example.com     # or a domain
+   ./aemctl ui auth deny alice@example.com    # signed-in sessions stop working at once
+   ./aemctl ui auth status
+   ./aemctl ui auth off                       # back to no login (then ./aemctl ui restart)
+   ```
+
+Google accepts `http://` redirect URIs only for `localhost`. To reach the UI from other machines, put
+it behind an HTTPS reverse proxy with a real host name, keep the UI on `127.0.0.1`, and use that name:
+`--url https://aem.example.com` (the redirect URI becomes `https://aem.example.com/auth/callback`;
+the session cookie is then marked `Secure`). Example with [Caddy](https://caddyserver.com):
+`aem.example.com { reverse_proxy 127.0.0.1:9000 }`.
+
+The configuration, including the client secret and the key that signs session cookies, is stored in
+`.secrets/ui-auth.json` (mode 600, git-ignored). Sessions last 12 hours (`--session-hours`). Every
+signed-in user has full access; there are no roles.
 
 ## Running the CLI in a container (`./aemctl-docker`)
 
@@ -347,14 +388,20 @@ Like the Cloud Manager web tier config pipeline, per environment, from the CLI o
 - Validation needs the SDK dispatcher tools from `./aemctl build --aem sdk` (6.5/LTS environments use them too).
 - Repositories: `https://`, `ssh://`, `git@host:org/repo.git`; from the CLI also `file://` or a local folder.
 
-**Private repositories.** The CLI uses your normal git setup (ssh-agent, credential helper). The web
-UI runs in a container, so give it access when you start it (opt-in):
+**Private repositories.** The CLI uses your normal git setup (ssh-agent, credential helper). For the
+web UI (and the CLI too), the simplest is the **Git credentials** button in the UI header: add a
+repository, org or host, a user name and a read-only token. Tokens are saved in
+`.secrets/git-credentials` (mode 600, git-ignored) and are never shown again; the UI can only list,
+replace and remove them. Alternatives, when you start the UI:
 
 ```bash
 ssh-add                                   # load your key in the agent first
 ./aemctl ui start --git-ssh               # forwards the ssh-agent; keys never leave the host
-./aemctl ui start --git-credentials ~/.aemctl/git-credentials   # HTTPS token, mounted read-only
+./aemctl ui start --git-credentials ~/.aemctl/git-credentials   # your own file, mounted read-only
 ```
+
+With `--git-credentials FILE` that file replaces `.secrets/git-credentials` and the UI shows it
+read-only.
 
 The credentials file uses the git format, one URL per line, with no comments. A line can cover one
 repository, an org/group, or a whole host. The most specific line wins, so stacks that deploy from
@@ -423,13 +470,17 @@ docker/aem/bake.sh           installs service pack / Forms in a container; commi
 docker/aem/start.sh          container entrypoint (packages, Forms ordering, JVM/debug options)
 docker/aem/forms-native.sh   native OS libraries for the AEM Forms add-on
 docker/dispatcher/Dockerfile SDK dispatcher image + SDK helper scripts
-docker/ui/                   web UI: Dockerfile, server.py (stdlib), index.html
+docker/ui/                   web UI: Dockerfile, server.py, auth.py (Google sign-in), gitcreds.py, index.html
+                             (Python standard library only)
 dispatcher/src/              default dispatcher config (flexible mode)
 templates/docker-compose.yml.tmpl
 scripts/setup-host.sh        host prerequisites for Oracle Linux 8+
 scripts/lib/*.sh             common, ports, registry, sdk/build, classic (6.5/LTS), health checks,
                              dispatcher (config pipeline from git)
 tests/*.bats                 unit tests (bats tests/)
+tests/test_ui_server.py      web UI sign-in and git credentials tests (python3 -m unittest)
+scripts/git-credential-file  read-only git credential helper (per repository, org or host)
+.secrets/                    git credentials and sign-in config (created on use, git-ignored)
 sdk/  packages/  jdk/        drop folders: SDK zip + Forms add-on, packages, Oracle JDK (git-ignored)
 aem65/  aemlts/              drop folders: 6.5 / LTS quickstart, license, service pack, Forms (git-ignored)
 envs/                        generated per environment (git-ignored)
@@ -441,6 +492,7 @@ docs/REFERENCE_NOTES.md      notes on the earlier aem-docker repo
 ```bash
 shellcheck -x aemctl scripts/*.sh scripts/lib/*.sh docker/aem/start.sh docker/aem/bake.sh
 bats tests/
+python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
 Adobe and Oracle binaries are licensed: `.gitignore` keeps SDK zips, jars, `.far` files, JDK files,
