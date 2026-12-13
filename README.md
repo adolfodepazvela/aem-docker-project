@@ -14,6 +14,7 @@ automatically assigned ports, so several environments can run side by side.
 - Local HTTPS names for every environment (`https://<env>.local`) through a Traefik load balancer
 - Dispatcher config deployed from git per environment, and one shared OpenFaaS for all of them
 - Log analysis for all environments: Grafana + Loki at `https://logs.local`
+- AI assistants can create and manage environments: an MCP server and a Claude Code skill
 
 ## Prerequisites
 
@@ -370,6 +371,60 @@ repository). Deploys use those images as they are. `--build` (or *Build the imag
 the UI) builds them with `faas-cli build` and loads them into the cluster instead; CE refuses such
 images, so this only works with a licensed OpenFaaS (Standard). A refused deploy says so clearly.
 
+## AI assistants (MCP)
+
+Any AI assistant that supports the [Model Context Protocol](https://modelcontextprotocol.io) can create
+and manage environments: "create an AEM 6.5 LTS environment called qa with 2 GB heap", "why does
+publish of dev not start?", "deploy the dispatcher config from branch develop to dev".
+
+The server is `mcp/aemctl_mcp.py` (Python 3.6+, standard library only, stdio). It runs the same
+`./aemctl` as the terminal and the web UI. Tools:
+
+| Tool | What it does |
+|---|---|
+| `list_environments`, `environment_status`, `build_info` | environments, health, URLs, built versions |
+| `create_environment` | name, AEM version (`sdk`, `6.5`, `lts`), memory, Forms, dispatcher, debug, ports, packages |
+| `start_environment`, `restart_environment`, `stop_environment` | whole environment or one service |
+| `environment_logs` | recent lines of author, publish or dispatcher, optional filter |
+| `install_package`, `deploy_dispatcher`, `dispatcher_history`, `build_images` | packages, dispatcher config from git, images |
+| `destroy_environment` | needs `confirm_name` = the name (the assistant has to ask you first) |
+| `get_job`, `list_jobs` | progress of long operations |
+| `domains_status`, `logging_status` | local HTTPS names, log analysis |
+
+Long operations (create, start, restart, build, install, dispatcher deploy, destroy) run as background
+jobs: the tool answers at once with a job id and the assistant follows the job with `get_job`, so a
+20-minute AEM start does not hit the client's time limit. Jobs keep running if the assistant
+disconnects; their output is in `.build/mcp/jobs/`.
+
+**Claude Code:** nothing to set up. `.mcp.json` registers the server for this project (Claude Code
+asks once to allow it) and the skill `.claude/skills/aem-local-lab/` explains the workflows.
+
+**Other clients:** add a stdio server with command `python3` and the absolute path of the script:
+
+```json
+{
+  "mcpServers": {
+    "aem-local-lab": {
+      "command": "python3",
+      "args": ["/path/to/aem-docker-project/mcp/aemctl_mcp.py"]
+    }
+  }
+}
+```
+
+- **Claude Desktop:** *Settings > Developer > Edit config* (`claude_desktop_config.json`), the block above.
+- **Cursor:** `.cursor/mcp.json` in the project or `~/.cursor/mcp.json`, the block above.
+- **VS Code (Copilot agent mode):** `.vscode/mcp.json` with `{"servers": {"aem-local-lab": {"type": "stdio", "command": "python3", "args": [".../mcp/aemctl_mcp.py"]}}}`.
+- **Codex CLI:** `codex mcp add aem-local-lab -- python3 /path/to/mcp/aemctl_mcp.py`.
+- **Gemini CLI:** `mcpServers` in `~/.gemini/settings.json`, the block above.
+
+Agents that read `AGENTS.md` (Codex, Copilot, Cursor, ...) find the workflow and rules there.
+
+Safety: the server only runs `./aemctl` with checked arguments (names, versions, git URLs without
+credentials, existing `.zip` files); it never runs sudo (local domains still need you in a terminal),
+and destroy needs an explicit confirmation. Set `AEMCTL_MCP_CLI=./aemctl-docker` to run the CLI in a
+container instead (see below).
+
 ## Running the CLI in a container (`./aemctl-docker`)
 
 `./aemctl-docker` runs `./aemctl` inside a throwaway container (the same `aem-sdk-ui:local` image as
@@ -663,6 +718,7 @@ tests/test_ui_server.py      web UI sign-in and git credentials tests (python3 -
 docker/faas/Dockerfile       aem-faas-tools: k3d, helm, faas-cli (OpenFaaS)
 docker/logging/              Loki, Alloy and Grafana configs, the "AEM logs" dashboard
 scripts/lib/logging.sh       log analysis: Grafana + Loki + Alloy
+mcp/aemctl_mcp.py            MCP server for AI assistants (.mcp.json, .claude/skills/aem-local-lab/, AGENTS.md)
 scripts/lib/domains.sh       local domains: Traefik routes, local CA / HTTPS, /etc/hosts block
 scripts/lib/faas.sh          shared OpenFaaS: cluster, install, deploy from git
 scripts/git-credential-file  read-only git credential helper (per repository, org or host)

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aem-local-lab": {
+      "command": "python3",
+      "args": ["mcp/aemctl_mcp.py"]
+    }
+  }
+}
