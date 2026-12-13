@@ -19,6 +19,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$ROOT/scripts/lib/health.sh"
 # shellcheck source=scripts/lib/dispatcher.sh
 . "$ROOT/scripts/lib/dispatcher.sh"
+# shellcheck source=scripts/lib/faas.sh
+. "$ROOT/scripts/lib/faas.sh"
+# shellcheck source=scripts/lib/domains.sh
+. "$ROOT/scripts/lib/domains.sh"
 
 WAIT_TIMEOUT="${AEMCTL_TIMEOUT:-1800}"         # seconds to wait for readiness
 PKG_TIMEOUT="${AEMCTL_PKG_TIMEOUT:-600}"       # extra seconds for packages once bundles are active
@@ -60,6 +64,13 @@ Usage:
                                           deploy, verify (automatic rollback); settings are saved
   ./aemctl dispatcher rollback <name> [--to RELEASE|original]
   ./aemctl dispatcher history <name>      deployed releases and results
+  ./aemctl domains on [--port 80] | off | sync | status   local names: author.<name>.local,
+                                          publish.<name>.local, <name>.local (dispatcher), via a
+                                          proxy on 127.0.0.1 and /etc/hosts (sync asks for sudo)
+  ./aemctl faas up [--port 8080] | stop | delete | status | password   one shared OpenFaaS (k3d)
+  ./aemctl faas deploy [--repo URL] [--ref REF] [--path FOLDER] [--file stack.yml] [--build-only]
+                                          functions from git: build, deploy, verify (rollback)
+  ./aemctl faas remove|logs <function>    AEM calls functions at http://openfaas:31112/function/<name>
   ./aemctl destroy <name> [--keep-data]   remove containers, network, volumes and slot
   ./aemctl help
   ./aemctl-docker <command>               the same CLI, run inside a container (host needs only Docker)
@@ -272,6 +283,7 @@ EOF
   if ! env_compose "$name" up -d; then
     die "docker compose up failed for '$name'. Inspect with './aemctl logs $name', clean up with './aemctl destroy $name'."
   fi
+  env_networks_changed "$name"
   if [ "$wait" = "true" ]; then
     wait_ready "$name" || { print_summary "$name"; die "Environment '$name' did not become ready (see above)."; }
   fi
@@ -383,6 +395,12 @@ print_summary() {
 }
 
 # --- lifecycle -------------------------------------------------------------------
+# After compose up: the domain proxy and OpenFaaS join the environment's network.
+env_networks_changed() {
+  net_attach "$1"
+  domains_refresh
+}
+
 # Optional second argument: one service (author, publish or dispatcher) instead of the whole stack.
 need_service() {  # name [service]
   [ -n "${2:-}" ] || return 0
@@ -430,10 +448,12 @@ cmd_start() {
   need_env "${1:-}"; need_service "$1" "${2:-}"; detect_runtime
   if [ -n "${2:-}" ]; then
     env_compose "$1" up -d --no-deps "$2"
+    env_networks_changed "$1"
     wait_service "$1" "$2"
     return
   fi
   env_compose "$1" up -d
+  env_networks_changed "$1"
   wait_ready "$1" && print_summary "$1"
 }
 
@@ -457,10 +477,12 @@ cmd_restart() {
     else
       env_compose "$1" up -d --no-deps "$2"
     fi
+    env_networks_changed "$1"
     wait_service "$1" "$2"
     return
   fi
   env_compose "$1" restart
+  env_networks_changed "$1"
   wait_ready "$1" && print_summary "$1"
 }
 
@@ -656,6 +678,7 @@ cmd_destroy() {
     die "Environment '$name' does not exist."
   fi
   detect_runtime
+  net_detach "$name"   # the proxy / OpenFaaS leave the network, so compose can remove it
   if [ -f "$ENVS_DIR/$name/docker-compose.yml" ]; then
     if [ "$keep" = true ]; then
       compose "$name" --profile dispatcher down --remove-orphans
@@ -665,6 +688,7 @@ cmd_destroy() {
   fi
   rm -rf "${ENVS_DIR:?}/$name"
   registry_free "$name"
+  domains_refresh
   if [ "$keep" = true ]; then
     ok "'$name' destroyed; data kept in volumes aem-$name-* (a new '$name' will reuse them)"
   else
@@ -810,7 +834,7 @@ cmd_ui() {
     --security-opt label=disable \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "$ROOT:$ROOT" -w "$ROOT" \
-    -e AEMCTL_ROOT="$ROOT" -e UI_PORT="$port" -e UI_HOST_CHECK="$hostcheck"
+    -e AEMCTL_ROOT="$ROOT" -e UI_PORT="$port" -e UI_HOST_CHECK="$hostcheck" -e AEMCTL_IN_CONTAINER=1
   local d
   for d in ${AEMCTL_UI_MOUNTS:-}; do   # extra folders (e.g. package folders outside the repo)
     d="$(abs_dir "$d")"; set -- "$@" -v "$d:$d"
@@ -825,6 +849,10 @@ cmd_ui() {
   else
     # Docker Desktop: publish the port; mkdir lock to match aemctl on the macOS host (no flock there).
     set -- "$@" -p "$listen:$port:$port" -e UI_LISTEN=0.0.0.0 -e AEMCTL_FORCE_MKDIR_LOCK=1
+  fi
+  # The host's /etc/hosts, read-only: the UI shows whether local domain names are in it.
+  if [ "${AEMCTL_IN_CONTAINER:-0}" != 1 ] && [ -f /etc/hosts ]; then
+    set -- "$@" -v "$(cd /etc && pwd -P)/hosts:/run/aemctl/host-hosts:ro" -e AEMCTL_HOSTS_FILE_RO=/run/aemctl/host-hosts
   fi
   # Git access for dispatcher deploys (opt-in): SSH agent and/or a read-only git-credentials file.
   if [ "$gitssh" = 1 ]; then
@@ -878,6 +906,8 @@ main() {
     logs) cmd_logs "$@" ;;
     install) cmd_install "$@" ;;
     dispatcher) cmd_dispatcher "$@" ;;
+    domains) cmd_domains "$@" ;;
+    faas|openfaas) cmd_faas "$@" ;;
     destroy|rm) cmd_destroy "$@" ;;
     help|-h|--help) usage ;;
     *) usage >&2; die "Unknown command: $cmd" ;;

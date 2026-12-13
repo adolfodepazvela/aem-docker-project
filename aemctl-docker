@@ -58,7 +58,8 @@ for d in ${AEMCTL_UI_MOUNTS:-} ${AEMCTL_SDK_DIR:-} ${AEMCTL_ENVS_DIR:-} ${AEMCTL
 done
 
 opts=(--rm -i -w "$WORKDIR" --security-opt label=disable
-      -v "$SOCK:$SOCK" -e AEMCTL_ROOT="$ROOT" -e AEMCTL_HOST_OS="$(uname -s)" -e AEMCTL_HOST_NAME="$(hostname)")
+      -v "$SOCK:$SOCK" -e AEMCTL_ROOT="$ROOT" -e AEMCTL_HOST_OS="$(uname -s)" -e AEMCTL_HOST_NAME="$(hostname)"
+      -e AEMCTL_IN_CONTAINER=1)
 for d in "${MOUNTS[@]}"; do opts+=(-v "$d:$d"); done
 # Git access for './aemctl-docker dispatcher deploy' (private repositories).
 if [ -n "${AEMCTL_GIT_CREDENTIALS:-}" ] && [ -f "$AEMCTL_GIT_CREDENTIALS" ]; then
@@ -79,7 +80,7 @@ fi
 [ -t 0 ] && [ -t 1 ] && opts+=(-t)   # TTY for colours and Ctrl-C on 'logs -f' / waits
 
 while IFS='=' read -r var _; do
-  case "$var" in AEMCTL_ROOT|AEMCTL_HOST_OS|AEMCTL_HOST_NAME) continue ;; esac
+  case "$var" in AEMCTL_ROOT|AEMCTL_HOST_OS|AEMCTL_HOST_NAME|AEMCTL_IN_CONTAINER) continue ;; esac
   opts+=(-e "$var")
 done < <(env | grep -E '^(AEMCTL_[A-Z0-9_]+|JDK_VERSION|OL_VERSION|AEM65_JDK_MAJOR|AEMLTS_JDK_MAJOR|AEM_ADMIN_USER|AEM_ADMIN_PASSWORD)=' || true)
 

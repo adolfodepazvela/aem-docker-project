@@ -7,7 +7,10 @@ AEM_LOGIN_PATH="/libs/granite/core/content/login.html"
 ctr_name() { echo "aem-$1-$2"; }   # env service
 
 ctr_state() {  # container -> running|exited|missing ...
-  $DOCKER inspect --format '{{.State.Status}}' "$1" 2>/dev/null || echo missing
+  # Some Docker versions print an empty line before failing on a missing container.
+  local s
+  s="$($DOCKER inspect --format '{{.State.Status}}' "$1" 2>/dev/null)" && [ -n "$s" ] && { echo "$s"; return; }
+  echo missing
 }
 
 ctr_health() {

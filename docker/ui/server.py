@@ -44,6 +44,8 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 GIT_URL_RE = re.compile(r"^(https://[^\s:]+(:[0-9]+)?/\S+|ssh://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._~/-]+)$")
 GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/+-]{1,200}$")
 GIT_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]{1,300}$")
+FN_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+STACK_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.ya?ml$")
 RELEASE_RE = re.compile(r"^([0-9]{8}T[0-9]{6}Z-[0-9a-f]{4,40}(-[0-9]+)?|original)$")
 
 # Host-header check (DNS-rebinding guard) when the UI is only meant for this machine.
@@ -53,6 +55,8 @@ ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"} | {
 
 AUTH = Auth(os.path.join(ROOT, ".secrets", "ui-auth.json"))
 CREDS = GitCreds(ROOT)
+FAAS_JOB = "~openfaas"    # job "environment" keys: one OpenFaaS / domains job at a time
+DOMAINS_JOB = "~domains"
 REQUEST = threading.local()  # .user of the request being handled (recorded on the jobs it starts)
 
 
@@ -315,6 +319,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(CREDS.list())
         if r == ["info"]:
             return self.send_json(aemctl_json("info"))
+        if r == ["domains"]:
+            return self.send_json(aemctl_json("domains", "status", "--json", timeout=60))
+        if r == ["faas"]:
+            data = aemctl_json("faas", "status", "--json", timeout=60)
+            data["job"] = next((j.id for j in running_jobs() if j.env == FAAS_JOB), None)
+            return self.send_json(data)
+        if r == ["faas", "password"]:
+            out = subprocess.run([AEMCTL, "faas", "password"], cwd=ROOT, capture_output=True, text=True, timeout=60)
+            if out.returncode != 0:
+                raise Failed(ANSI.sub("", out.stderr).strip() or "OpenFaaS is not running")
+            return self.send_json({"user": "admin", "password": out.stdout.strip()})
+        if r == ["faas", "logs"]:
+            fn = (q.get("function") or [""])[0]
+            if not FN_RE.match(fn):
+                raise BadRequest("Invalid function name")
+            out = subprocess.run([AEMCTL, "faas", "logs", fn, "--tail", "300"], cwd=ROOT,
+                                 capture_output=True, text=True, timeout=60)
+            return self.send_json({"function": fn, "text": ANSI.sub("", out.stdout + out.stderr)})
         if r == ["envs"]:
             envs = aemctl_json("list", "--json")
             busy = {j.env: j.id for j in running_jobs() if j.env}
@@ -359,6 +381,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(start_job("build", None, args).to_json(), 202)
         if r == ["envs"]:
             return self.send_json(self.create(self.read_json()).to_json(), 202)
+        if r[:1] == ["domains"] and len(r) == 2 and r[1] in ("on", "off"):
+            return self.send_json(start_job("domains", DOMAINS_JOB, ["domains", r[1]]).to_json(), 202)
+        if r[:1] == ["faas"] and len(r) == 2:
+            act = r[1]
+            if act in ("up", "stop", "delete"):
+                return self.send_json(start_job("faas", FAAS_JOB, ["faas", act]).to_json(), 202)
+            if act == "deploy":
+                return self.send_json(start_job("faas", FAAS_JOB, self.faas_deploy(self.read_json())).to_json(), 202)
+            if act == "remove":
+                body = self.read_json()
+                fn = str((body.get("function") if isinstance(body, dict) else "") or "")
+                if not FN_RE.match(fn):
+                    raise BadRequest("Invalid function name")
+                return self.send_json(start_job("faas", FAAS_JOB, ["faas", "remove", fn]).to_json(), 202)
         if r in (["git-credentials"], ["git-credentials", "delete"]):
             body = self.read_json()
             if not isinstance(body, dict):
@@ -436,6 +472,29 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def disp_deploy(name, b):
+        repo, ref, path = Handler.git_source(b)
+        args = ["dispatcher", "deploy", name, "--repo", repo, "--ref", ref, "--path", path]
+        if b.get("validate_only"):
+            args.append("--validate-only")
+        return args
+
+    @staticmethod
+    def faas_deploy(b):
+        repo, ref, path = Handler.git_source(b)
+        args = ["faas", "deploy", "--repo", repo, "--ref", ref, "--path", path]
+        f = str(b.get("file") or "").strip()
+        if f:
+            if not STACK_FILE_RE.match(f):
+                raise BadRequest("Stack file must be a .yml file name, e.g. stack.yml")
+            args += ["--file", f]
+        if b.get("build"):
+            args.append("--build")
+        return args
+
+    @staticmethod
+    def git_source(b):
+        if not isinstance(b, dict):
+            raise BadRequest("Expected a JSON object")
         repo = str(b.get("repo") or "").strip()
         ref = str(b.get("ref") or "").strip()
         path = str(b.get("path") or "").strip().strip("/") or "."
@@ -450,10 +509,7 @@ class Handler(BaseHTTPRequestHandler):
         if path != "." and (not GIT_PATH_RE.match(path) or path.startswith("-")
                             or any(x in ("", ".", "..", ".git") for x in segs)):
             raise BadRequest("Folder must be a relative path inside the repository, e.g. dispatcher/src")
-        args = ["dispatcher", "deploy", name, "--repo", repo, "--ref", ref, "--path", path]
-        if b.get("validate_only"):
-            args.append("--validate-only")
-        return args
+        return repo, ref, path
 
     def install(self, name, q):
         fname = os.path.basename((q.get("filename") or [""])[0])

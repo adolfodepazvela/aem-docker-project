@@ -67,6 +67,15 @@ button.danger.solid { background: var(--bad); border-color: var(--bad); color: #
 @keyframes spin { to { transform: rotate(360deg); } }
 .empty { text-align: center; padding: 60px 20px; color: var(--muted); background: var(--panel);
   border: 1px dashed var(--line); border-radius: 10px; }
+section.faas { margin-top: 28px; }
+section.faas h3, section.activity h3 { font-size: 14px; margin: 0 0 8px; }
+.faas-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 10px; }
+.faas-panel .urls { font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.faas-panel .urls code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.cmd { display: flex; gap: 8px; align-items: center; }
+.cmd code { flex: 1; background: var(--code-bg); color: var(--code-text); padding: 7px 10px; border-radius: 7px;
+  font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 section.activity { margin-top: 28px; }
 section.activity h3 { font-size: 14px; margin: 0 0 8px; }
 .jobs { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
@@ -129,6 +138,7 @@ table.creds td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-a
     <span class="who" id="who" hidden></span>
     <button id="btn-logout" hidden>Sign out</button>
     <button id="btn-theme" title="Toggle theme">◐</button>
+    <button id="btn-domains">Local domains</button>
     <button id="btn-creds">Git credentials</button>
     <button id="btn-build">Build images</button>
     <button id="btn-new" class="primary">New environment</button>
@@ -137,6 +147,10 @@ table.creds td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-a
 
 <main>
   <div id="envs" class="grid"></div>
+  <section class="faas">
+    <h3>OpenFaaS <span class="meta" style="font-weight:400">· one shared gateway for all environments</span></h3>
+    <div id="faas" class="faas-panel"><span class="meta">loading…</span></div>
+  </section>
   <section class="activity">
     <h3>Activity</h3>
     <div id="jobs" class="jobs"><div class="job"><span class="sub">No jobs yet.</span></div></div>
@@ -237,6 +251,54 @@ table.creds td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-a
       <button value="cancel" formnovalidate>Close</button>
       <button value="validate" id="disp-validate">Validate only</button>
       <button value="deploy" class="primary" id="disp-deploy">Deploy</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Local domains -->
+<dialog id="dlg-domains">
+  <div class="dlg-head"><h3>Local domains</h3><span id="dom-state"></span></div>
+  <div class="dlg-body">
+    <span class="hint">Open every environment by name: <code>author.&lt;env&gt;.local</code>, <code>publish.&lt;env&gt;.local</code> and
+      <code>&lt;env&gt;.local</code> (dispatcher, so your vhosts see a real host name). A small proxy on this machine
+      (127.0.0.1) routes the names; your computer finds them through <code>/etc/hosts</code>.</span>
+    <div id="dom-hosts"></div>
+    <div class="hist-wrap"><table class="creds" id="dom-names"><tr><td class="meta">loading…</td></tr></table></div>
+  </div>
+  <div class="dlg-foot">
+    <button id="dom-close">Close</button>
+    <button id="dom-off" class="danger" hidden>Turn off</button>
+    <button id="dom-on" class="primary" hidden>Turn on</button>
+  </div>
+</dialog>
+
+<!-- OpenFaaS deploy -->
+<dialog id="dlg-faas">
+  <form method="dialog" id="form-faas">
+    <div class="dlg-head"><h3>Deploy functions to OpenFaaS</h3></div>
+    <div class="dlg-body">
+      <div class="stages">Pipeline: <strong>Fetch</strong> (one folder from git, with a stack.yml) → <strong>Deploy</strong> the images
+        named in it → <strong>Verify</strong> (the previous release is redeployed if the new functions do not start). The settings are saved.
+        OpenFaaS Community Edition runs only <strong>public</strong> images (e.g. published by your CI to ghcr.io or Docker Hub).</div>
+      <label>Git repository <input type="text" name="repo" placeholder="git@github.com:org/functions.git or https://github.com/org/functions.git" autocomplete="off" required></label>
+      <div class="row">
+        <label>Branch, tag or commit <input type="text" name="ref" value="main" autocomplete="off" required></label>
+        <label>Folder with the stack file <input type="text" name="path" value="." autocomplete="off" required></label>
+      </div>
+      <label>Stack file <input type="text" name="file" placeholder="stack.yml (default)" autocomplete="off"></label>
+      <label class="check"><input type="checkbox" name="build"> Build the images from source first (faas-cli build) · needs a licensed
+        OpenFaaS (Standard): Community Edition refuses locally built images</label>
+      <span class="hint">Private repositories: HTTPS, add a token in <a href="#" onclick="openCreds();return false">Git credentials</a>;
+        SSH, start the UI with <code>./aemctl ui start --git-ssh</code>.</span>
+      <div class="err" id="faas-err"></div>
+      <div>
+        <strong style="font-size:13px">History</strong>
+        <div class="hist-wrap" style="margin-top:6px"><table class="hist" id="faas-hist"><tr><td class="meta">No deploys yet.</td></tr></table></div>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button value="cancel" formnovalidate>Close</button>
+      <button value="deploy" class="primary">Deploy</button>
     </div>
   </form>
 </dialog>
@@ -380,7 +442,10 @@ function svcRow(env, svc, label, port, st) {
   if (disabled) return `<tr><td>${label}</td><td class="meta" colspan="3">disabled</td></tr>`;
   const container = (env.containers || {})[svc] || "?";
   const path = svc === "dispatcher" ? "/" : "/aem/start.html";
-  const link = container === "running" ? `<a href="http://${host}:${port}${path}" target="_blank" rel="noopener">${esc(host)}:${port}</a>` : `<span class="meta">${esc(host)}:${port}</span>`;
+  const dom = domainFor(env.name, svc);
+  const base = dom || `http://${host}:${port}`;
+  const shown = dom ? dom.replace(/^http:\/\//, "") : `${host}:${port}`;
+  const link = container === "running" ? `<a href="${esc(base)}${path}" target="_blank" rel="noopener" title="${esc(host)}:${port}">${esc(shown)}</a>` : `<span class="meta">${esc(shown)}</span>`;
   const r = container === "running" ? (s ? s.readiness : null) : container;
   return `<tr><td>${label}</td><td>${link}</td><td style="text-align:right">${readinessBadge(r)}</td><td class="svc-act">${svcButtons(env, svc, label, container)}</td></tr>`;
 }
@@ -527,7 +592,7 @@ async function refreshStatus() {
   renderEnvs();
 }
 async function loop() {
-  await refreshEnvs(); await refreshJobs();
+  await refreshEnvs(); await refreshJobs(); refreshFaas(); refreshDomains();
   setTimeout(loop, 5000);
 }
 async function statusLoop() { await refreshStatus(); setTimeout(statusLoop, 15000); }
@@ -552,7 +617,7 @@ async function showJob(id) {
       }
       since = j.next;
       if (j.status === "running" && dlg.open) jobTimer = setTimeout(tick, 1500);
-      else { refreshEnvs(); refreshJobs(); refreshStatus(); refreshInfo(); }
+      else { refreshEnvs(); refreshJobs(); refreshStatus(); refreshInfo(); refreshFaas(); refreshDomains(); }
     } catch (e) { out.textContent += "\n" + e.message; }
   };
   tick();
@@ -678,7 +743,7 @@ async function loadLogs() {
   if ($("#dlg-logs").open && $("#logs-auto").checked) logsTimer = setTimeout(loadLogs, 4000);
 }
 function openLogs(name) {
-  logsTarget = name; $("#logs-name").textContent = name; $("#logs-out").textContent = "loading…";
+  logsTarget = name; $("#logs-name").textContent = name; $("#logs-out").textContent = "loading…"; $("#logs-tabs").hidden = false;
   $("#dlg-logs").showModal(); loadLogs();
 }
 $("#logs-tabs").onclick = e => {
@@ -688,7 +753,153 @@ $("#logs-tabs").onclick = e => {
   $("#logs-out").textContent = "loading…"; loadLogs();
 };
 $("#logs-auto").onchange = () => { if ($("#logs-auto").checked) loadLogs(); else clearTimeout(logsTimer); };
-$("#logs-close").onclick = () => { clearTimeout(logsTimer); $("#dlg-logs").close(); };
+$("#logs-close").onclick = () => { clearTimeout(logsTimer); $("#dlg-logs").close(); $("#logs-tabs").hidden = false; };
+
+// ---------- local domains
+state.domains = null;
+function domainFor(env, svc) {
+  const d = state.domains;
+  if (!d || !d.enabled || d.proxy !== "running") return null;
+  const port = svc === "author" ? 4502 : svc === "publish" ? 4503 : 80;
+  const n = d.names.find(x => x.target === `aem-${env}-${svc}:${port}`);
+  return n ? n.url : null;
+}
+async function refreshDomains() {
+  try { state.domains = await api("/api/domains"); } catch (e) { state.domains = null; }
+  if ($("#dlg-domains").open) renderDomains();
+}
+function renderDomains() {
+  const d = state.domains;
+  if (!d) { $("#dom-names").innerHTML = `<tr><td class="meta">Could not read the status.</td></tr>`; return; }
+  $("#dom-state").innerHTML = d.enabled
+    ? badge(d.proxy === "running" ? "on" : `proxy ${d.proxy}`, d.proxy === "running" ? "ok" : "warn") : badge("off", "idle");
+  $("#dom-on").hidden = d.enabled && d.proxy === "running";
+  $("#dom-on").textContent = d.enabled ? "Start proxy" : "Turn on";
+  $("#dom-off").hidden = !d.enabled;
+  $("#dom-hosts").innerHTML = !d.enabled ? "" : d.hosts_in_sync
+    ? `<span class="hint">${badge("/etc/hosts up to date", "ok")}</span>`
+    : `<div class="hint" style="margin-bottom:6px">${badge("/etc/hosts needs updating", "warn")} Your computer does not know the
+        newest names yet. Run this once in a terminal in the project folder (it asks for your password, as it edits /etc/hosts):</div>
+       <div class="cmd"><code id="dom-cmd">${esc(d.hosts_command)}</code><button type="button" class="mini" id="dom-copy">Copy</button></div>`;
+  const c = $("#dom-copy");
+  if (c) c.onclick = () => navigator.clipboard.writeText(d.hosts_command).then(() => toast("Copied"), () => toast("Copy failed"));
+  $("#dom-names").innerHTML = d.names.length
+    ? `<tr><th>Name</th><th>Goes to</th></tr>` + d.names.map(n =>
+        `<tr><td>${d.enabled ? `<a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.url.replace(/^http:\/\//, ""))}</a>` : esc(n.host)}</td>
+         <td><code>${esc(n.target)}</code></td></tr>`).join("")
+    : `<tr><td class="meta">No environments yet.</td></tr>`;
+}
+async function openDomains() { $("#dlg-domains").showModal(); renderDomains(); await refreshDomains(); renderDomains(); }
+$("#btn-domains").onclick = openDomains;
+$("#dom-close").onclick = () => $("#dlg-domains").close();
+async function domainsAct(a) {
+  try { const j = await api(`/api/domains/${a}`, { method: "POST", json: {} }); $("#dlg-domains").close(); refreshJobs(); showJob(j.id); }
+  catch (e) { toast(e.message); }
+}
+$("#dom-on").onclick = () => domainsAct("on");
+$("#dom-off").onclick = () => domainsAct("off");
+
+// ---------- OpenFaaS
+state.faas = null;
+async function refreshFaas() {
+  try { state.faas = await api("/api/faas"); } catch (e) { state.faas = { error: e.message }; }
+  renderFaas();
+}
+function renderFaas() {
+  const f = state.faas, el = $("#faas");
+  if (!f) return;
+  if (f.error) { el.innerHTML = `<span class="meta">${esc(f.error)}</span>`; return; }
+  const dis = f.job ? "disabled" : "";
+  const busy = f.job ? `<div class="busy"><span class="spin"></span> working… <a href="#" onclick="showJob('${f.job}');return false">show output</a></div>` : "";
+  const st = f.state === "missing" ? badge("not installed", "idle")
+    : f.state !== "running" ? badge(f.state, "idle") : f.gateway_ready ? badge("ready", "ok") : badge("starting", "warn");
+  let body = "";
+  if (f.state === "missing") {
+    body = `<div class="hint">Runs OpenFaaS Community Edition on a small Kubernetes (k3s) in Docker, shared by all environments
+      (about 1 GB of memory). The first start downloads the images and takes a few minutes. OpenFaaS CE is licensed for personal
+      use or a limited commercial trial: check the <a href="https://github.com/openfaas/faas/blob/master/EULA.md" target="_blank" rel="noopener">EULA</a>.</div>`;
+  } else if (f.state === "running") {
+    const gw = f.domain_url || f.url;
+    body = `<div class="urls">
+        <span>Gateway: <a href="${esc(gw)}/ui/" target="_blank" rel="noopener">${esc(gw.replace(/^http:\/\//, ""))}/ui/</a></span>
+        <span>From AEM: <code>${esc(f.aem_url)}/function/&lt;name&gt;</code></span>
+        <span>User <code>admin</code> · <a href="#" id="faas-pw">show password</a></span>
+      </div>`;
+    const last = (f.history || [])[0];
+    if (f.settings && f.settings.repo) {
+      const bad = last && ["failed", "fetch-failed", "build-failed", "rolled-back"].includes(last.status);
+      body += `<div class="disp-line" style="padding:0">Source: ${esc(shortRepo(f.settings.repo))} @ ${esc(f.settings.ref)} · ${esc(f.settings.path)}
+        ${last ? `· last: ${badge(last.status, bad ? "bad" : "ok")} ${esc(ago(last.time))}` : ""}</div>`;
+    }
+    body += f.functions.length
+      ? `<table class="svc">${f.functions.map(fn => `<tr><td>${esc(fn.name)}</td>
+          <td class="meta" style="word-break:break-all">${esc(fn.image)}</td>
+          <td style="text-align:right">${badge(`${fn.available}/${fn.replicas} ready`, fn.available >= 1 ? "ok" : "warn")}</td>
+          <td class="svc-act"><button class="mini" onclick="faasLogs('${esc(fn.name)}')">Logs</button>
+            <button class="mini danger" ${dis} onclick="faasRemove(this,'${esc(fn.name)}')">Remove</button></td></tr>`).join("")}</table>`
+      : `<div class="meta">No functions yet. Deploy them from a git repository with a stack.yml.</div>`;
+  }
+  const btns = f.state === "missing"
+    ? `<button class="primary" ${dis} onclick="faasAct('up')">Install OpenFaaS</button>`
+    : f.state !== "running"
+      ? `<button class="primary" ${dis} onclick="faasAct('up')">Start</button><button class="danger" ${dis} onclick="faasDelete(this)">Delete</button>`
+      : `<button class="primary" ${dis} onclick="openFaasDeploy()">Deploy functions</button>
+         <button ${dis} onclick="faasAct('stop')">Stop</button><button class="danger" ${dis} onclick="faasDelete(this)">Delete</button>`;
+  el.innerHTML = `<div class="card-head"><strong>Gateway</strong>${st}</div>${body}${busy}<div class="actions">${btns}</div>`;
+  const pw = $("#faas-pw");
+  if (pw) pw.onclick = async ev => {
+    ev.preventDefault();
+    try { const r = await api("/api/faas/password"); pw.outerHTML = `<code>${esc(r.password)}</code>`; } catch (e) { toast(e.message); }
+  };
+}
+async function faasAct(a, json = {}) {
+  try { const j = await api(`/api/faas/${a}`, { method: "POST", json }); refreshFaas(); refreshJobs(); showJob(j.id); }
+  catch (e) { toast(e.message); }
+}
+function faasDelete(b) {
+  if (!b.dataset.armed) {
+    b.dataset.armed = "1"; b.textContent = "Click again: delete OpenFaaS and all functions";
+    setTimeout(() => { delete b.dataset.armed; b.textContent = "Delete"; }, 4000); return;
+  }
+  faasAct("delete");
+}
+function faasRemove(b, name) { if (confirmRemove(b)) faasAct("remove", { function: name }); }
+async function faasLogs(name) {
+  $("#logs-name").textContent = `function ${name}`;
+  $("#logs-tabs").hidden = true;
+  $("#dlg-logs").showModal();
+  $("#logs-out").textContent = "loading…";
+  try { const r = await api(`/api/faas/logs?function=${encodeURIComponent(name)}`); $("#logs-out").textContent = r.text || "(no output)"; }
+  catch (e) { $("#logs-out").textContent = e.message; }
+}
+function renderFaasHistory(f) {
+  const h = (f && f.history) || [];
+  $("#faas-hist").innerHTML = h.length ? `<tr><th>When</th><th>Result</th><th>Commit</th><th>Functions</th><th>Message</th></tr>` + h.map(x => {
+    const k = ["deployed", "validated", "removed"].includes(x.status) ? "ok" : "bad";
+    return `<tr><td>${esc(ago(x.time))}</td><td>${badge(x.status, k)}${x.release && x.release === f.active ? " " + badge("active", "ok") : ""}</td>
+      <td><code title="${esc(x.subject || "")}">${esc((x.commit || "").slice(0, 7))}</code></td>
+      <td>${esc(x.functions || "")}</td><td class="subj" title="${esc(x.message || "")}">${esc(x.message || x.subject || "")}</td></tr>`;
+  }).join("") : `<tr><td class="meta">No deploys yet.</td></tr>`;
+}
+function openFaasDeploy() {
+  const f = state.faas || {}, form = $("#form-faas"), st = f.settings || {};
+  $("#faas-err").textContent = "";
+  form.repo.value = st.repo || ""; form.ref.value = st.ref || "main"; form.path.value = st.path || "."; form.file.value = st.file || "";
+  form.build.checked = false;
+  renderFaasHistory(f);
+  $("#dlg-faas").showModal();
+}
+$("#form-faas").addEventListener("submit", async ev => {
+  const v = ev.submitter && ev.submitter.value;
+  if (v !== "deploy") return;
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    const j = await api("/api/faas/deploy", { method: "POST", json: { repo: f.repo.value, ref: f.ref.value, path: f.path.value,
+      file: f.file.value, build: f.build.checked } });
+    $("#dlg-faas").close(); refreshFaas(); refreshJobs(); showJob(j.id);
+  } catch (e) { $("#faas-err").textContent = e.message; }
+});
 
 // ---------- signed-in user
 async function refreshMe() {
@@ -750,6 +961,8 @@ $("#form-creds").addEventListener("submit", async ev => {
 // ---------- start
 refreshMe();
 refreshInfo();
+refreshDomains().then(renderEnvs);
+refreshFaas();
 // First env list, then readiness right away (so the page does not show "…" for 15 s).
 refreshEnvs().then(() => { refreshJobs(); statusLoop(); setTimeout(loop, 5000); });
 </script>

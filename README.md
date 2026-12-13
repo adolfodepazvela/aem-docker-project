@@ -83,6 +83,11 @@ Then open <http://localhost:4502> (admin / admin).
 ./aemctl dispatcher history <name> [--json]
 ./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]
             [--git-ssh] [--git-credentials FILE]
+./aemctl ui auth google|allow|deny|status|off            Google sign-in for the web UI
+./aemctl domains on [--port 80] | off | sync | status    local names: <env>.local etc.
+./aemctl faas up [--port 8080] | stop | delete | status | password   one shared OpenFaaS
+./aemctl faas deploy [--repo URL] [--ref REF] [--path FOLDER] [--file stack.yml] [--build]
+./aemctl faas remove <function> | logs <function>
 ./aemctl list --json | status <name> --json | info   machine-readable output
 ./aemctl destroy <name> [--keep-data]
 ./aemctl-docker <any aemctl command>      same CLI, run inside a container (host needs only Docker)
@@ -130,7 +135,8 @@ A browser dashboard for the same operations as the CLI: every environment with i
 **logs** (author / publish / dispatcher, auto-refresh), **install package** (upload a zip),
 **destroy** (type the name to confirm, optional keep-data), **dispatcher config** (deploy from git,
 history, rollback; see [Dispatcher pipeline](#dispatcher-pipeline-deploy-from-git)), **git credentials**
-(HTTPS tokens for private repositories) and **build images** (pick the AEM version).
+(HTTPS tokens for private repositories), **local domains** (see [Local domains](#local-domains-envlocal)),
+the shared **OpenFaaS** panel (see [OpenFaaS](#openfaas-one-for-all-environments)) and **build images** (pick the AEM version).
 The header shows what is built for each AEM version. Each action runs
 `./aemctl` as a background job; its output streams live and recent jobs are listed under *Activity*.
 
@@ -188,6 +194,71 @@ the session cookie is then marked `Secure`). Example with [Caddy](https://caddys
 The configuration, including the client secret and the key that signs session cookies, is stored in
 `.secrets/ui-auth.json` (mode 600, git-ignored). Sessions last 12 hours (`--session-hours`). Every
 signed-in user has full access; there are no roles.
+
+## Local domains (`<env>.local`)
+
+Open the environments by name instead of port numbers:
+
+| Name | Goes to |
+|------|---------|
+| `http://author.<env>.local` | author of `<env>` |
+| `http://publish.<env>.local` | publish of `<env>` |
+| `http://<env>.local` | dispatcher of `<env>` (your vhosts see a real host name, as in production) |
+| `http://gateway.openfaas.local` | the shared [OpenFaaS](#openfaas-one-for-all-environments) gateway |
+
+```bash
+./aemctl domains on        # starts the proxy and adds the names to /etc/hosts (asks for sudo)
+./aemctl domains status    # names, and whether /etc/hosts is up to date
+./aemctl domains sync      # after creating or destroying environments: update /etc/hosts
+./aemctl domains off       # removes the proxy and the names
+```
+
+Or in the web UI: **Local domains** in the header (turn on/off, see the names). The environment
+cards then link to the names. The UI cannot edit your computer's `/etc/hosts` (it runs in a
+container); when new names are missing it shows the one command to run: `./aemctl domains sync`.
+
+How it works: one small nginx container (`aem-proxy`) listens on `127.0.0.1:80` only, joins each
+environment's network and routes by host name (stopped containers give a clear 503). `/etc/hosts`
+gets a block between `# >>> aemctl domains` markers, with IPv4 and IPv6 entries (avoids slow `.local`
+lookups on macOS); nothing else in the file is changed. Port 80 busy? `./aemctl domains on --port 8081`
+(the names then need `:8081`). The names only work on this computer.
+
+## OpenFaaS (one for all environments)
+
+One OpenFaaS gateway shared by every environment: OpenFaaS Community Edition on a small Kubernetes
+(k3s) that runs in Docker ([k3d](https://k3d.io)). Nothing to install on the host; the tools (k3d,
+helm, faas-cli) run in the `aem-faas-tools` image (`docker/faas/Dockerfile`). It uses about 1 GB of memory.
+
+```bash
+./aemctl faas up            # create/start it (first time: downloads images, a few minutes)
+./aemctl faas status        # gateway, functions, deploy history
+./aemctl faas password      # gateway user is admin
+./aemctl faas deploy --repo https://github.com/org/functions.git --ref main --path functions
+./aemctl faas logs <function> | remove <function>
+./aemctl faas stop          # keeps the functions;  ./aemctl faas delete  removes everything
+```
+
+Or in the web UI: the **OpenFaaS** panel (install/start/stop, functions with logs and remove, deploy
+from git with history, show password).
+
+| From | Gateway URL |
+|------|-------------|
+| AEM (any environment) | `http://openfaas:31112/function/<name>` (the OpenFaaS node joins every environment's network as `openfaas`) |
+| This computer | `http://127.0.0.1:8080` (UI at `/ui/`; `--port` to change), or `http://gateway.openfaas.local` with local domains on |
+
+**Deploying functions** works like the dispatcher pipeline: **Fetch** one folder of a git repository
+(branch, tag or commit) with a `stack.yml` → **Deploy** the functions → **Verify** they run. If they
+do not start, the previous release is deployed again. The repository, branch and folder are saved,
+and the history keeps the commit and result of each deploy. Private repositories use the same
+[git credentials](#dispatcher-pipeline-deploy-from-git) as the dispatcher pipeline.
+
+**Licence and images.** OpenFaaS Community Edition is licensed for personal use or a limited
+commercial trial: read the [EULA](https://github.com/openfaas/faas/blob/master/EULA.md) before using it
+at a company. CE also runs **only public images**: the `image:` of each function in `stack.yml` must be
+pullable by anyone (for example built and published by your CI to a public ghcr.io or Docker Hub
+repository). Deploys use those images as they are. `--build` (or *Build the images from source* in
+the UI) builds them with `faas-cli build` and loads them into the cluster instead; CE refuses such
+images, so this only works with a licensed OpenFaaS (Standard). A refused deploy says so clearly.
 
 ## Running the CLI in a container (`./aemctl-docker`)
 
@@ -479,6 +550,9 @@ scripts/lib/*.sh             common, ports, registry, sdk/build, classic (6.5/LT
                              dispatcher (config pipeline from git)
 tests/*.bats                 unit tests (bats tests/)
 tests/test_ui_server.py      web UI sign-in and git credentials tests (python3 -m unittest)
+docker/faas/Dockerfile       aem-faas-tools: k3d, helm, faas-cli (OpenFaaS)
+scripts/lib/domains.sh       local domains: proxy config and /etc/hosts block
+scripts/lib/faas.sh          shared OpenFaaS: cluster, install, deploy from git
 scripts/git-credential-file  read-only git credential helper (per repository, org or host)
 .secrets/                    git credentials and sign-in config (created on use, git-ignored)
 sdk/  packages/  jdk/        drop folders: SDK zip + Forms add-on, packages, Oracle JDK (git-ignored)

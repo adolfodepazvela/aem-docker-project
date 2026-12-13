@@ -94,7 +94,7 @@ _disp_git() {
   fi
 }
 
-# disp_fetch URL REF PATH RELEASES_DIR
+# disp_fetch URL REF PATH RELEASES_DIR [REQUIRED_FILE[|ALTERNATIVE...]]
 # Checks out PATH of URL at REF and copies it to RELEASES_DIR/<id>. Sets DISP_RELEASE (id),
 # DISP_COMMIT, DISP_SUBJECT, DISP_AUTHOR, DISP_DATE. Returns 1 (with a message) on failure.
 disp_fetch() {
@@ -133,9 +133,16 @@ disp_fetch() {
   fi
   wr="$(cd "$w" && pwd -P)"; sr="$(cd "$w/$path" && pwd -P)"
   case "$sr" in "$wr"|"$wr"/*) ;; *) rm -rf "$w" "$w.err"; warn "'$path' points outside the repository."; return 1 ;; esac
-  if [ ! -f "$sr/conf.dispatcher.d/dispatcher.any" ]; then
+  # The folder must hold the expected file (alternatives separated by |).
+  local req="${5:-conf.dispatcher.d/dispatcher.any}" r found=""
+  for r in $(echo "$req" | tr '|' ' '); do [ -f "$sr/$r" ] && { found="$r"; break; }; done
+  if [ -z "$found" ]; then
     rm -rf "$w" "$w.err"
-    warn "No conf.dispatcher.d/dispatcher.any in '$path' at $(echo "$DISP_COMMIT" | cut -c1-10): is it the dispatcher src folder?"
+    if [ -z "${5:-}" ]; then
+      warn "No conf.dispatcher.d/dispatcher.any in '$path' at $(echo "$DISP_COMMIT" | cut -c1-10): is it the dispatcher src folder?"
+    else
+      warn "No $(echo "$req" | sed 's/|/ or /g') in '$path' at $(echo "$DISP_COMMIT" | cut -c1-10)."
+    fi
     return 1
   fi
   base="$(date -u +%Y%m%dT%H%M%SZ)-$(echo "$DISP_COMMIT" | cut -c1-10)"; id="$base"; n=1
