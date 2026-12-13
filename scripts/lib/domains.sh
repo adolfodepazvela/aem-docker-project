@@ -8,6 +8,7 @@
 #   https://gateway.openfaas.local -> the shared OpenFaaS gateway (when it is installed)
 #   https://traefik.local         -> the Traefik dashboard (routes and their state)
 #   https://lab.local             -> AEM Local Lab, the web UI (when it runs: ./aemctl ui start)
+#   https://logs.local            -> Grafana log analysis (when on: ./aemctl logging on)
 #
 # The web UI is reached on a second listener on network aem-lab (Linux: the network's gateway
 # address, the UI uses the host network there). Traefik adds a secret header the UI checks there
@@ -80,6 +81,11 @@ domains_routes() {
   fi
   echo "traefik.$DOMAIN_SUFFIX dashboard"
   echo "$(lab_host) $(lab_target)"
+  if declare -F logging_exists >/dev/null && logging_exists; then
+    echo "logs.$DOMAIN_SUFFIX $GRAFANA_CTR:3000"
+  else
+    echo "logs.$DOMAIN_SUFFIX logs-off"
+  fi
 }
 
 # route_label HOST TARGET: what a name leads to, for people.
@@ -87,6 +93,8 @@ route_label() {
   if [ "$2" = dashboard ]; then echo "Traefik dashboard"
   elif [ "$1" = "$(lab_host)" ]; then
     if [ "$2" = ui-off ]; then echo "AEM Local Lab - not running (./aemctl ui start)"; else echo "AEM Local Lab (web UI)"; fi
+  elif [ "$1" = "logs.$DOMAIN_SUFFIX" ]; then
+    if [ "$2" = logs-off ]; then echo "Log analysis - off (./aemctl logging on)"; else echo "Log analysis (Grafana)"; fi
   else echo "$2"; fi
 }
 
@@ -102,7 +110,7 @@ domains_traefik_conf() {
   echo "http:"
   echo "  routers:"
   while read -r host target; do
-    [ -n "$host" ] && [ "$target" != ui-off ] || continue
+    [ -n "$host" ] && [ "${target%-off}" = "$target" ] || continue
     id="$(printf '%s' "$host" | tr '.' '-')"
     if [ "$host" = "$(lab_host)" ]; then
       printf '    %s:\n      rule: "Host(`%s`)"\n      entryPoints: [websecure]\n      service: %s\n      middlewares: [lab-proxy-secret]\n      tls: {}\n' "$id" "$host" "$id"
@@ -117,7 +125,7 @@ domains_traefik_conf() {
   fi
   echo "  services:"
   while read -r host target; do
-    [ -n "$host" ] && [ "$target" != dashboard ] && [ "$target" != ui-off ] || continue
+    [ -n "$host" ] && [ "$target" != dashboard ] && [ "${target%-off}" = "$target" ] || continue
     id="$(printf '%s' "$host" | tr '.' '-')"
     printf '    %s:\n      loadBalancer:\n        passHostHeader: true\n        servers:\n          - url: "http://%s"\n' "$id" "$target"
   done <<<"$routes"
@@ -355,6 +363,9 @@ domains_refresh() {
   fi
   lab_network_ensure
   $DOCKER network connect "$LAB_NETWORK" "$PROXY_CONTAINER" >/dev/null 2>&1 || true
+  if [ -n "${LOG_NETWORK:-}" ] && $DOCKER network inspect "$LOG_NETWORK" >/dev/null 2>&1; then
+    $DOCKER network connect "$LOG_NETWORK" "$PROXY_CONTAINER" >/dev/null 2>&1 || true
+  fi
   if [ "${1:-}" != --quiet ] && ! domains_hosts_in_sync; then
     warn "New local names: update /etc/hosts with './aemctl domains sync' (in a terminal on this computer)."
   fi

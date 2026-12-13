@@ -1,0 +1,9 @@
+apiVersion: 1
+providers:
+  - name: aem-local-lab
+    folder: AEM Local Lab
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

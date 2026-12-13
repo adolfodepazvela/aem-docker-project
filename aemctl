@@ -23,6 +23,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$ROOT/scripts/lib/faas.sh"
 # shellcheck source=scripts/lib/domains.sh
 . "$ROOT/scripts/lib/domains.sh"
+# shellcheck source=scripts/lib/logging.sh
+. "$ROOT/scripts/lib/logging.sh"
 
 WAIT_TIMEOUT="${AEMCTL_TIMEOUT:-1800}"         # seconds to wait for readiness
 PKG_TIMEOUT="${AEMCTL_PKG_TIMEOUT:-600}"       # extra seconds for packages once bundles are active
@@ -71,6 +73,9 @@ Usage:
                                           <name>.local (dispatcher), traefik.local: a Traefik load
                                           balancer on 127.0.0.1 and /etc/hosts (sync asks for sudo)
   ./aemctl domains trust|untrust          trust the local HTTPS certificate authority (once)
+  ./aemctl logging on [--port 3300] [--retention 7d] | off | delete | status | password
+                                          log analysis for all environments: Grafana + Loki at
+                                          https://logs.local (or http://localhost:3300)
   ./aemctl faas up [--port 8080] | stop | delete | status | password   one shared OpenFaaS (k3d)
   ./aemctl faas deploy [--repo URL] [--ref REF] [--path FOLDER] [--file stack.yml] [--build-only]
                                           functions from git: build, deploy, verify (rollback)
@@ -403,6 +408,7 @@ print_summary() {
 env_networks_changed() {
   net_attach "$1"
   domains_refresh
+  logging_refresh
 }
 
 # Optional second argument: one service (author, publish or dispatcher) instead of the whole stack.
@@ -683,6 +689,7 @@ cmd_destroy() {
   fi
   detect_runtime
   net_detach "$name"   # the proxy / OpenFaaS leave the network, so compose can remove it
+  logging_refresh --exclude "$name"   # the log collector lets go of the log volumes
   if [ -f "$ENVS_DIR/$name/docker-compose.yml" ]; then
     if [ "$keep" = true ]; then
       compose "$name" --profile dispatcher down --remove-orphans
@@ -932,6 +939,7 @@ main() {
     dispatcher) cmd_dispatcher "$@" ;;
     domains) cmd_domains "$@" ;;
     faas|openfaas) cmd_faas "$@" ;;
+    logging) cmd_logging "$@" ;;
     destroy|rm) cmd_destroy "$@" ;;
     help|-h|--help) usage ;;
     *) usage >&2; die "Unknown command: $cmd" ;;

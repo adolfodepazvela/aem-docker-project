@@ -1,0 +1,50 @@
+# Loki for AEM Local Lab (single process, files in the aem-loki-data volume).
+# Retention: LOKI_RETENTION (set by ./aemctl logging on --retention, default 7d).
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  retention_period: ${LOKI_RETENTION:-7d}
+  reject_old_samples: true
+  reject_old_samples_max_age: ${LOKI_RETENTION:-7d}
+  ingestion_rate_mb: 16          # first read of large existing log files
+  ingestion_burst_size_mb: 32
+  per_stream_rate_limit: 8MB
+  per_stream_rate_limit_burst: 16MB
+  max_query_series: 5000
+  volume_enabled: true
+
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: true
+  retention_delete_delay: 1h
+  delete_request_store: filesystem
+
+analytics:
+  reporting_enabled: false

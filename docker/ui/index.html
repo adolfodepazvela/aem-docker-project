@@ -60,6 +60,10 @@ button:hover:not(:disabled) { border-color: var(--muted); }
 button:disabled { opacity: .5; cursor: not-allowed; }
 button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
 button.danger { color: var(--bad); }
+a.btn { display: inline-block; font-size: 13px; padding: 6px 12px; border-radius: 7px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--text); text-decoration: none; }
+a.btn:hover { border-color: var(--muted); }
+a.btn.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
 button.danger.solid { background: var(--bad); border-color: var(--bad); color: #fff; }
 .busy { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--warn); }
 .spin { width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
@@ -150,6 +154,10 @@ table.creds td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-a
   <section class="faas">
     <h3>OpenFaaS <span class="meta" style="font-weight:400">· one shared gateway for all environments</span></h3>
     <div id="faas" class="faas-panel"><span class="meta">loading…</span></div>
+  </section>
+  <section class="faas">
+    <h3>Log analysis <span class="meta" style="font-weight:400">· Grafana + Loki, logs of every environment in one place</span></h3>
+    <div id="logging" class="faas-panel"><span class="meta">loading…</span></div>
   </section>
   <section class="activity">
     <h3>Activity</h3>
@@ -561,6 +569,7 @@ function renderEnvs() {
         ${running ? `<button ${dis} onclick="act('${e.name}','stop')">Stop</button><button ${dis} onclick="act('${e.name}','restart')">Restart</button>`
                   : `<button ${dis} class="primary" onclick="act('${e.name}','start')">Start</button>`}
         <button onclick="openLogs('${e.name}')">Logs</button>
+        ${state.logging && state.logging.state === "running" ? `<a class="btn" href="${esc(state.logging.dashboard)}?var-env=${encodeURIComponent(e.name)}" target="_blank" rel="noopener">Analyse logs</a>` : ""}
         <button ${dis || (running ? "" : "disabled")} onclick="openInstall('${e.name}')">Install package</button>
         ${dispEnabled(e) ? `<button ${dis} onclick="openDisp('${e.name}')">Dispatcher config</button>` : ""}
         <button ${dis} class="danger" onclick="openDestroy('${e.name}')">Destroy</button>
@@ -594,7 +603,7 @@ async function refreshStatus() {
   renderEnvs();
 }
 async function loop() {
-  await refreshEnvs(); await refreshJobs(); refreshFaas(); refreshDomains();
+  await refreshEnvs(); await refreshJobs(); refreshFaas(); refreshDomains(); refreshLogging();
   setTimeout(loop, 5000);
 }
 async function statusLoop() { await refreshStatus(); setTimeout(statusLoop, 15000); }
@@ -619,7 +628,7 @@ async function showJob(id) {
       }
       since = j.next;
       if (j.status === "running" && dlg.open) jobTimer = setTimeout(tick, 1500);
-      else { refreshEnvs(); refreshJobs(); refreshStatus(); refreshInfo(); refreshFaas(); refreshDomains(); }
+      else { refreshEnvs(); refreshJobs(); refreshStatus(); refreshInfo(); refreshFaas(); refreshDomains(); refreshLogging(); }
     } catch (e) { out.textContent += "\n" + e.message; }
   };
   tick();
@@ -809,6 +818,54 @@ async function domainsAct(a) {
 }
 $("#dom-on").onclick = () => domainsAct("on");
 $("#dom-off").onclick = () => domainsAct("off");
+
+// ---------- Log analysis
+state.logging = null;
+async function refreshLogging() {
+  const was = state.logging && state.logging.state;
+  try { state.logging = await api("/api/logging"); } catch (e) { state.logging = { error: e.message }; }
+  renderLogging();
+  if (was !== state.logging.state) refreshEnvs();   // cards show "Analyse logs" when it runs
+}
+function renderLogging() {
+  const l = state.logging, el = $("#logging");
+  if (!l) return;
+  if (l.error) { el.innerHTML = `<span class="meta">${esc(l.error)}</span>`; return; }
+  const dis = l.job ? "disabled" : "";
+  const busy = l.job ? `<div class="busy"><span class="spin"></span> working… <a href="#" onclick="showJob('${l.job}');return false">show output</a></div>` : "";
+  const st = l.state === "missing" ? badge("off", "idle") : l.state === "running" ? badge("running", "ok") : badge("stopped", "idle");
+  let body;
+  if (l.state === "missing") {
+    body = `<div class="hint">Collects every AEM log file (error.log, request.log, access.log, …) of author and publish and the
+      dispatcher output of all environments, labelled by environment, instance, file and level. Search, live tail and charts in
+      Grafana. About 1 GB of memory; the first start downloads the images (about 600 MB). Logs are kept ${esc(l.retention)}.</div>`;
+  } else {
+    const srcs = (l.sources || []).map(x => `${x.env}/${x.instance}`).join(", ") || "none yet";
+    body = `<div class="urls">
+        <span>Open: <a href="${esc(l.dashboard)}" target="_blank" rel="noopener">${esc(l.url.replace(/^https?:\/\//, ""))}</a></span>
+        <span>Sources: ${esc(srcs)} + dispatchers</span>
+        <span>Kept ${esc(l.retention)}</span>
+      </div>`;
+  }
+  const btns = l.state === "running"
+    ? `<a class="btn primary" href="${esc(l.dashboard)}" target="_blank" rel="noopener">Open logs</a>
+       <button ${dis} onclick="loggingAct('off')">Stop</button><button class="danger" ${dis} onclick="loggingDelete(this)">Delete</button>`
+    : l.state === "stopped"
+      ? `<button class="primary" ${dis} onclick="loggingAct('on')">Start</button><button class="danger" ${dis} onclick="loggingDelete(this)">Delete</button>`
+      : `<button class="primary" ${dis} onclick="loggingAct('on')">Turn on</button>`;
+  el.innerHTML = `<div class="card-head"><strong>Logs</strong>${st}</div>${body}${busy}<div class="actions">${btns}</div>`;
+}
+async function loggingAct(a) {
+  try { const j = await api(`/api/logging/${a}`, { method: "POST" }); refreshLogging(); refreshJobs(); showJob(j.id); }
+  catch (e) { toast(e.message); }
+}
+function loggingDelete(b) {
+  if (!b.dataset.armed) {
+    b.dataset.armed = "1"; b.textContent = "Click again: delete the stored logs";
+    setTimeout(() => { delete b.dataset.armed; b.textContent = "Delete"; }, 4000); return;
+  }
+  loggingAct("delete");
+}
 
 // ---------- OpenFaaS
 state.faas = null;

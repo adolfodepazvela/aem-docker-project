@@ -13,6 +13,7 @@ automatically assigned ports, so several environments can run side by side.
 - One CLI: `./aemctl`, plus the **AEM Local Lab** web UI at `https://lab.local` (or `http://localhost:9000`)
 - Local HTTPS names for every environment (`https://<env>.local`) through a Traefik load balancer
 - Dispatcher config deployed from git per environment, and one shared OpenFaaS for all of them
+- Log analysis for all environments: Grafana + Loki at `https://logs.local`
 
 ## Prerequisites
 
@@ -102,7 +103,8 @@ Skip `domains on`/`trust` if you do not want local names: the UI then is on <htt
 Then open <https://author.dev.local> (admin / admin), <https://publish.dev.local> and <https://dev.local>
 (dispatcher). Without local domains: <http://localhost:4502>.
 
-**Optional:** private git repositories for dispatcher deploys ([Git credentials](#private-repositories)),
+**Optional:** log analysis for all environments: `./aemctl logging on` (see [Log analysis](#log-analysis-grafana--loki)),
+private git repositories for dispatcher deploys ([Git credentials](#private-repositories)),
 Google sign-in for the UI ([Google sign-in](#google-sign-in)), the shared [OpenFaaS](#openfaas-one-for-all-environments).
 
 **Updating:** `git pull`, then `./aemctl ui restart` (and `./aemctl domains sync` if the release notes say so).
@@ -289,6 +291,47 @@ How it works:
 - **Names:** `/etc/hosts` gets a block between `# >>> aemctl domains` markers, with IPv4 and IPv6
   entries (avoids slow `.local` lookups on macOS); nothing else in the file changes. The names only
   work on this computer.
+
+## Log analysis (Grafana + Loki)
+
+One place to search the logs of every environment and instance:
+
+```bash
+./aemctl logging on        # first time: downloads the images (about 600 MB), then starts in seconds
+./aemctl logging status    # state, URL and which environments are collected
+./aemctl logging off       # stop (logs are kept)        ./aemctl logging delete   # remove containers and stored logs
+./aemctl logging password  # Grafana admin password (only needed to change dashboards)
+```
+
+Or in AEM Local Lab: the **Log analysis** panel (turn on, stop, delete, open), and **Analyse logs** on each
+environment card opens the dashboard filtered to that environment.
+
+Open **<https://logs.local>** (with [local domains](#local-domains-envlocal-https) on; run `./aemctl domains sync`
+once so the name is in `/etc/hosts`), or <http://localhost:3300>.
+
+- **What is collected:** every `*.log` of author and publish (`error.log`, `request.log`, `access.log`,
+  `audit.log`, `history.log`, custom loggers, ...) and the dispatcher output (Apache access and error
+  lines), from all environments, also the ones created later.
+- **Labels to filter on:** `env` (environment), `instance` (author / publish / dispatcher), `file`
+  (`error.log`, ... or `stdout` for the dispatcher), `level` (ERROR, WARN, INFO, ... when the line has one).
+  A stack trace stays with its error entry.
+- **Dashboard "AEM logs"** (home page): filters for environment, instance, file and level, a search box
+  (regular expression, any case), entries and errors over time, AEM responses by status, slow responses
+  (over 1 s, from `request.log`) and the log lines. **Explore** for your own queries, for example:
+  ```
+  {env="dev", instance="publish", file="error.log"} |= "NullPointerException"
+  sum by (env) (count_over_time({level="ERROR"} [5m]))
+  ```
+- **Kept 7 days** (older logs are deleted): `./aemctl logging on --retention 30d` to change it. Port:
+  `--port 3301`.
+- **How it runs:** three containers on network `aem-logging`: `aem-loki` (store, volume
+  `aem-loki-data`), `aem-grafana` (UI, `127.0.0.1` only) and `aem-alloy` (collector). Alloy reads the
+  log volumes read-only; it is recreated when environments are created or destroyed. To read the
+  dispatcher output it has the Docker socket (read-only mount). Configs: `docker/logging/`.
+- **Access:** anyone who opens Grafana on this computer can search the logs; changing dashboards needs
+  the admin login. Grafana does not call home or download plugins.
+- **Memory:** about 1 GB together. Logs are read from the start of each file the first time, so a
+  big existing `error.log` takes a moment to appear.
 
 ## OpenFaaS (one for all environments)
 
@@ -618,6 +661,8 @@ scripts/lib/*.sh             common, ports, registry, sdk/build, classic (6.5/LT
 tests/*.bats                 unit tests (bats tests/)
 tests/test_ui_server.py      web UI sign-in and git credentials tests (python3 -m unittest)
 docker/faas/Dockerfile       aem-faas-tools: k3d, helm, faas-cli (OpenFaaS)
+docker/logging/              Loki, Alloy and Grafana configs, the "AEM logs" dashboard
+scripts/lib/logging.sh       log analysis: Grafana + Loki + Alloy
 scripts/lib/domains.sh       local domains: Traefik routes, local CA / HTTPS, /etc/hosts block
 scripts/lib/faas.sh          shared OpenFaaS: cluster, install, deploy from git
 scripts/git-credential-file  read-only git credential helper (per repository, org or host)

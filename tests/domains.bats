@@ -146,3 +146,21 @@ mkenv() {  # mkenv NAME DISPATCHER(true|false)
   [ "$(jq -r '.https.trust_command' <<<"$output")" = "./aemctl domains trust" ]
   [ "$(jq -r '.hosts_in_sync' <<<"$output")" = false ]
 }
+
+@test "logs.local is a stable name, routed only when log analysis exists" {
+  mkenv dev true
+  run domains_routes
+  [[ "$output" == *"logs.local logs-off"* ]]
+  run domains_traefik_conf "$(domains_routes)"
+  [[ "$output" != *'Host(`logs.local`)'* ]]
+  . "$ROOT/scripts/lib/logging.sh"
+  DOCKER=true
+  ctr_state() { echo running; }
+  lab_target() { echo ui-off; }
+  run domains_routes
+  [[ "$output" == *"logs.local aem-grafana:3000"* ]]
+  run domains_traefik_conf "$(domains_routes)"
+  [[ "$output" == *'rule: "Host(`logs.local`)"'* ]]
+  [[ "$output" == *'- url: "http://aem-grafana:3000"'* ]]
+  [ "$(route_label logs.local aem-grafana:3000)" = "Log analysis (Grafana)" ]
+}

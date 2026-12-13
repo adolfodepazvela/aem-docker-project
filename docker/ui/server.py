@@ -67,6 +67,7 @@ AUTH = Auth(os.path.join(ROOT, ".secrets", "ui-auth.json"))
 CREDS = GitCreds(ROOT)
 FAAS_JOB = "~openfaas"    # job "environment" keys: one OpenFaaS / domains job at a time
 DOMAINS_JOB = "~domains"
+LOGGING_JOB = "~logging"
 REQUEST = threading.local()  # .user of the request being handled (recorded on the jobs it starts)
 
 
@@ -343,6 +344,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(aemctl_json("info"))
         if r == ["domains"]:
             return self.send_json(aemctl_json("domains", "status", "--json", timeout=60))
+        if r == ["logging"]:
+            data = aemctl_json("logging", "status", "--json", timeout=60)
+            data["job"] = next((j.id for j in running_jobs() if j.env == LOGGING_JOB), None)
+            return self.send_json(data)
         if r == ["faas"]:
             data = aemctl_json("faas", "status", "--json", timeout=60)
             data["job"] = next((j.id for j in running_jobs() if j.env == FAAS_JOB), None)
@@ -405,6 +410,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(self.create(self.read_json()).to_json(), 202)
         if r[:1] == ["domains"] and len(r) == 2 and r[1] in ("on", "off"):
             return self.send_json(start_job("domains", DOMAINS_JOB, ["domains", r[1]]).to_json(), 202)
+        if r[:1] == ["logging"] and len(r) == 2 and r[1] in ("on", "off", "delete"):
+            return self.send_json(start_job("logging", LOGGING_JOB, ["logging", r[1]]).to_json(), 202)
         if r[:1] == ["faas"] and len(r) == 2:
             act = r[1]
             if act in ("up", "stop", "delete"):

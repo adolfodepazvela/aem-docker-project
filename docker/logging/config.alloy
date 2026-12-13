@@ -1,0 +1,165 @@
+// Alloy for AEM Local Lab: sends every environment's logs to Loki with the labels
+//   env (environment name), instance (author | publish | dispatcher), file, level.
+//
+// AEM: every *.log in crx-quickstart/logs. ./aemctl mounts each environment's log volume
+// read-only at /logs/<env>/<instance> (the container is recreated when environments change).
+// Dispatcher: the container output (Apache access and error lines), read through Docker.
+
+// --- AEM files that start each entry with a date (error.log, history.log, audit.log, ...):
+// stack traces and other continuation lines stay with their entry.
+local.file_match "aem_entries" {
+  path_targets = [{
+    "__path__"         = "/logs/*/*/*.log",
+    "__path_exclude__" = "/logs/*/*/{request,access}.log",
+  }]
+  sync_period = "10s"
+}
+
+discovery.relabel "aem_entries" {
+  targets = local.file_match.aem_entries.targets
+  rule {
+    source_labels = ["__path__"]
+    regex         = "/logs/([^/]+)/([^/]+)/(.+)"
+    target_label  = "env"
+    replacement   = "$1"
+  }
+  rule {
+    source_labels = ["__path__"]
+    regex         = "/logs/([^/]+)/([^/]+)/(.+)"
+    target_label  = "instance"
+    replacement   = "$2"
+  }
+  rule {
+    source_labels = ["__path__"]
+    regex         = "/logs/([^/]+)/([^/]+)/(.+)"
+    target_label  = "file"
+    replacement   = "$3"
+  }
+  rule {
+    target_label = "job"
+    replacement  = "aem"
+  }
+}
+
+loki.source.file "aem_entries" {
+  targets    = discovery.relabel.aem_entries.output
+  forward_to = [loki.process.aem_entries.receiver]
+}
+
+loki.process "aem_entries" {
+  stage.multiline {
+    firstline     = "^\\d{2}\\.\\d{2}\\.\\d{4} \\d{2}:\\d{2}:\\d{2}"
+    max_wait_time = "3s"
+    max_lines     = 500
+  }
+  // 13.12.2026 18:21:06.123 *ERROR* [thread] logger message
+  stage.regex {
+    expression = "^\\S+ \\S+ \\*(?P<level>[A-Z]+)\\*"
+  }
+  stage.labels {
+    values = { level = "" }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+// --- request.log and access.log: one line per entry.
+local.file_match "aem_requests" {
+  path_targets = [{"__path__" = "/logs/*/*/{request,access}.log"}]
+  sync_period  = "10s"
+}
+
+discovery.relabel "aem_requests" {
+  targets = local.file_match.aem_requests.targets
+  rule {
+    source_labels = ["__path__"]
+    regex         = "/logs/([^/]+)/([^/]+)/(.+)"
+    target_label  = "env"
+    replacement   = "$1"
+  }
+  rule {
+    source_labels = ["__path__"]
+    regex         = "/logs/([^/]+)/([^/]+)/(.+)"
+    target_label  = "instance"
+    replacement   = "$2"
+  }
+  rule {
+    source_labels = ["__path__"]
+    regex         = "/logs/([^/]+)/([^/]+)/(.+)"
+    target_label  = "file"
+    replacement   = "$3"
+  }
+  rule {
+    target_label = "job"
+    replacement  = "aem"
+  }
+}
+
+loki.source.file "aem_requests" {
+  targets    = discovery.relabel.aem_requests.output
+  forward_to = [loki.write.local.receiver]
+}
+
+// --- Dispatcher: container output of aem-<env>-dispatcher.
+discovery.docker "dispatchers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "15s"
+  filter {
+    name   = "name"
+    values = ["-dispatcher"]
+  }
+}
+
+discovery.relabel "dispatchers" {
+  targets = discovery.docker.dispatchers.targets
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/aem-(.+)-dispatcher"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/aem-(.+)-dispatcher"
+    target_label  = "env"
+    replacement   = "$1"
+  }
+  rule {
+    target_label = "instance"
+    replacement  = "dispatcher"
+  }
+  rule {
+    target_label = "file"
+    replacement  = "stdout"
+  }
+  rule {
+    target_label = "job"
+    replacement  = "aem"
+  }
+}
+
+loki.source.docker "dispatchers" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.relabel.dispatchers.output
+  refresh_interval = "15s"
+  forward_to       = [loki.process.dispatchers.receiver]
+}
+
+loki.process "dispatchers" {
+  // [Sun Dec 13 18:21:06.123 2026] [dispatcher:warn] ... / [core:error] ...
+  stage.regex {
+    expression = "\\[(?:[a-z_]+:)?(?P<level>emerg|alert|crit|error|warn|notice|info|debug|trace[1-8])\\]"
+  }
+  stage.template {
+    source   = "level"
+    template = "{{ ToUpper .Value }}"
+  }
+  stage.labels {
+    values = { level = "" }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://aem-loki:3100/loki/api/v1/push"
+  }
+}
