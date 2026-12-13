@@ -739,3 +739,15 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 Adobe and Oracle binaries are licensed: `.gitignore` keeps SDK zips, jars, `.far` files, JDK files,
 `license.properties`, packages and `envs/` out of git.
+
+## License
+
+The code of this project is released under the [MIT License](LICENSE).
+
+It does not cover third-party material, which stays under its owners' terms:
+
+- `dispatcher/src`: the default dispatcher configuration, copied from Adobe's AEM SDK.
+- AEM, AEM Forms and JDK files: not included; you need your own licensed copies from Adobe and Oracle.
+- Software downloaded when images are built or services are started (Traefik, Grafana, Loki, Alloy, OpenFaaS, ...).
+
+This is an independent project, not affiliated with or endorsed by Adobe or Oracle.
