@@ -7,6 +7,11 @@
 #   https://<env>.local           -> dispatcher of <env>   (aem-<env>-dispatcher:80)
 #   https://gateway.openfaas.local -> the shared OpenFaaS gateway (when it is installed)
 #   https://traefik.local         -> the Traefik dashboard (routes and their state)
+#   https://lab.local             -> AEM Local Lab, the web UI (when it runs: ./aemctl ui start)
+#
+# The web UI is reached on a second listener on network aem-lab (Linux: the network's gateway
+# address, the UI uses the host network there). Traefik adds a secret header the UI checks there
+# (.secrets/ui-proxy-secret), so other containers that can reach that address cannot use the UI.
 #
 # Traefik (container aem-proxy) listens on 127.0.0.1:80 and :443 only; http redirects to https.
 # It joins each environment's network and reads its routes from a file that aemctl rewrites on
@@ -19,7 +24,7 @@
 #
 # /etc/hosts gets a managed block between markers (sudo once per change of names).
 
-PROXY_CONTAINER="aem-proxy"
+PROXY_CONTAINER="${AEMCTL_PROXY_CONTAINER:-aem-proxy}"
 PROXY_IMAGE="${AEMCTL_PROXY_IMAGE:-traefik:v3.1}"
 DOMAIN_SUFFIX="${AEMCTL_DOMAIN_SUFFIX:-local}"
 HOSTS_FILE="${AEMCTL_HOSTS_FILE:-/etc/hosts}"
@@ -29,7 +34,34 @@ TLS_DAYS=397          # leaf certificate validity (browsers accept up to 398 day
 TLS_RENEW_DAYS=30     # renew when it expires sooner than this
 
 proxy_dir() { echo "$BUILD_DIR/proxy"; }
-tls_dir() { echo "${AEMCTL_TLS_DIR:-$AEMCTL_ROOT/.secrets/tls}"; }
+LAB_NETWORK="${AEMCTL_LAB_NETWORK:-aem-lab}"
+secrets_dir() { echo "${AEMCTL_SECRETS_DIR:-$AEMCTL_ROOT/.secrets}"; }
+tls_dir() { echo "${AEMCTL_TLS_DIR:-$(secrets_dir)/tls}"; }
+lab_host() { echo "lab.$DOMAIN_SUFFIX"; }
+
+# ui_proxy_secret: the secret header value shared by Traefik and the web UI (created once).
+ui_proxy_secret() {
+  local f; f="$(secrets_dir)/ui-proxy-secret"
+  if [ ! -s "$f" ]; then
+    mkdir -p "$(secrets_dir)"; chmod 700 "$(secrets_dir)"
+    ( umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$f" )
+  fi
+  cat "$f"
+}
+
+lab_network_ensure() {
+  $DOCKER network inspect "$LAB_NETWORK" >/dev/null 2>&1 \
+    || $DOCKER network create --label aemctl=lab "$LAB_NETWORK" >/dev/null || die "Could not create network $LAB_NETWORK"
+}
+
+# lab_target: where Traefik reaches the web UI ("host:port"), or "ui-off" when it is not running.
+lab_target() {
+  local t=""
+  if [ -n "${DOCKER:-}" ] && [ "$(ctr_state "${UI_CONTAINER:-aem-sdk-ui}")" = running ]; then
+    t="$($DOCKER inspect --format '{{index .Config.Labels "aemctl.ui.proxy"}}' "${UI_CONTAINER:-aem-sdk-ui}" 2>/dev/null)"
+  fi
+  echo "${t:-ui-off}"
+}
 proxy_port() { cat "$(proxy_dir)/port" 2>/dev/null || echo "${AEMCTL_PROXY_PORT:-80}"; }
 proxy_https_port() { cat "$(proxy_dir)/https-port" 2>/dev/null || echo "${AEMCTL_PROXY_HTTPS_PORT:-443}"; }
 domains_enabled() { [ -f "$(proxy_dir)/enabled" ]; }
@@ -47,6 +79,15 @@ domains_routes() {
     echo "gateway.openfaas.$DOMAIN_SUFFIX $FAAS_NODE:$FAAS_NODEPORT"
   fi
   echo "traefik.$DOMAIN_SUFFIX dashboard"
+  echo "$(lab_host) $(lab_target)"
+}
+
+# route_label HOST TARGET: what a name leads to, for people.
+route_label() {
+  if [ "$2" = dashboard ]; then echo "Traefik dashboard"
+  elif [ "$1" = "$(lab_host)" ]; then
+    if [ "$2" = ui-off ]; then echo "AEM Local Lab - not running (./aemctl ui start)"; else echo "AEM Local Lab (web UI)"; fi
+  else echo "$2"; fi
 }
 
 domains_url() {  # domains_url HOST -> https://HOST[:port]
@@ -61,17 +102,22 @@ domains_traefik_conf() {
   echo "http:"
   echo "  routers:"
   while read -r host target; do
-    [ -n "$host" ] || continue
+    [ -n "$host" ] && [ "$target" != ui-off ] || continue
     id="$(printf '%s' "$host" | tr '.' '-')"
-    if [ "$target" = dashboard ]; then
+    if [ "$host" = "$(lab_host)" ]; then
+      printf '    %s:\n      rule: "Host(`%s`)"\n      entryPoints: [websecure]\n      service: %s\n      middlewares: [lab-proxy-secret]\n      tls: {}\n' "$id" "$host" "$id"
+    elif [ "$target" = dashboard ]; then
       printf '    %s:\n      rule: "Host(`%s`)"\n      entryPoints: [websecure]\n      service: api@internal\n      tls: {}\n' "$id" "$host"
     else
       printf '    %s:\n      rule: "Host(`%s`)"\n      entryPoints: [websecure]\n      service: %s\n      tls: {}\n' "$id" "$host" "$id"
     fi
   done <<<"$routes"
+  if grep -q "^$(lab_host) " <<<"$routes" && ! grep -q "^$(lab_host) ui-off$" <<<"$routes"; then
+    printf '  middlewares:\n    lab-proxy-secret:\n      headers:\n        customRequestHeaders:\n          X-Aemctl-Proxy: "%s"\n' "$(ui_proxy_secret)"
+  fi
   echo "  services:"
   while read -r host target; do
-    [ -n "$host" ] && [ "$target" != dashboard ] || continue
+    [ -n "$host" ] && [ "$target" != dashboard ] && [ "$target" != ui-off ] || continue
     id="$(printf '%s' "$host" | tr '.' '-')"
     printf '    %s:\n      loadBalancer:\n        passHostHeader: true\n        servers:\n          - url: "http://%s"\n' "$id" "$target"
   done <<<"$routes"
@@ -291,7 +337,7 @@ domains_write_config() {
   tls_leaf_ensure $(awk '{print $1}' <<<"$routes")
   # Traefik watches this file, not the certificate: the fingerprint line makes a new certificate
   # change the file, so Traefik loads it.
-  { domains_traefik_conf "$routes"
+  { umask 077; domains_traefik_conf "$routes"
     echo "# certificate: $(openssl x509 -noout -fingerprint -sha256 -in "$(tls_dir)/leaf/local.crt" 2>/dev/null | sed 's/.*=//')"
   } > "$d/dynamic/.aemctl.yml.tmp" && mv "$d/dynamic/.aemctl.yml.tmp" "$d/dynamic/aemctl.yml"
 }
@@ -307,6 +353,8 @@ domains_refresh() {
   if declare -F faas_exists >/dev/null && faas_exists; then
     $DOCKER network connect "$FAAS_NETWORK" "$PROXY_CONTAINER" >/dev/null 2>&1 || true
   fi
+  lab_network_ensure
+  $DOCKER network connect "$LAB_NETWORK" "$PROXY_CONTAINER" >/dev/null 2>&1 || true
   if [ "${1:-}" != --quiet ] && ! domains_hosts_in_sync; then
     warn "New local names: update /etc/hosts with './aemctl domains sync' (in a terminal on this computer)."
   fi
@@ -401,7 +449,7 @@ domains_status() {
   echo "Local domains: on   Traefik ($PROXY_CONTAINER) $st on 127.0.0.1:$(proxy_port) -> https :$(proxy_https_port)"
   while read -r host target; do
     [ -n "$host" ] || continue
-    [ "$target" != dashboard ] || target="Traefik dashboard"
+    target="$(route_label "$host" "$target")"
     printf '  %-44s -> %s\n' "$(domains_url "$host")" "$target"
   done <<<"$(domains_routes)"
   if domains_hosts_in_sync; then echo "  /etc/hosts: up to date"
@@ -418,7 +466,7 @@ domains_status_json() {
   detect_runtime
   local st=missing routes insync=false trusted=null rc=0 expires=""
   domains_enabled && st="$(ctr_state "$PROXY_CONTAINER")"
-  routes="$(domains_routes)"
+  routes="$(domains_routes | while read -r h t; do [ -n "$h" ] && printf '%s\t%s\n' "$h" "$(route_label "$h" "$t")"; done)"
   domains_hosts_in_sync && insync=true
   tls_trusted || rc=$?
   case "$rc" in 0) trusted=true ;; 2) trusted=null ;; *) trusted=false ;; esac
@@ -431,7 +479,7 @@ domains_status_json() {
      hosts_in_sync: $insync, hosts_command: "./aemctl domains sync",
      https: {ca_trusted: $trusted, trust_command: "./aemctl domains trust",
              certificate_expires: (if $expires == "" then null else $expires end)},
-     names: [$routes | split("\n")[] | select(length > 0) | split(" ") |
-             {host: .[0], target: (if .[1] == "dashboard" then "Traefik dashboard" else .[1] end),
+     names: [$routes | split("\n")[] | select(length > 0) | split("\t") |
+             {host: .[0], target: .[1],
               url: (if $hport == "443" then "https://" + .[0] else "https://" + .[0] + ":" + $hport end)}]}'
 }

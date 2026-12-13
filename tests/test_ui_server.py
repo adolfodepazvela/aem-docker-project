@@ -145,6 +145,40 @@ class UIServerTest(unittest.TestCase):
         return self.req(f"/auth/callback?state={q['state'][0]}&code=abc", cookie=login), q
 
     # --- tests
+    def test_load_balancer_listener_needs_the_secret(self):
+        psrv = ThreadingHTTPServer(("127.0.0.1", 0), self.server.Handler)
+        psrv.proxy_only = True
+        threading.Thread(target=psrv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{psrv.server_port}/api/envs"
+            secret_file = self.server.PROXY_SECRET_FILE
+            os.makedirs(os.path.dirname(secret_file), exist_ok=True)
+
+            def get(headers):
+                req = urllib.request.Request(url, headers={"Host": "lab.local", **headers})
+                try:
+                    return OPENER.open(req).status
+                except urllib.error.HTTPError as e:
+                    return e.code
+
+            if os.path.exists(secret_file):
+                os.remove(secret_file)
+            self.assertEqual(get({"X-Aemctl-Proxy": ""}), 403)           # no secret file yet
+            with open(secret_file, "w") as f:
+                f.write("a" * 64 + "\n")
+            self.assertEqual(get({}), 403)                               # header missing
+            self.assertEqual(get({"X-Aemctl-Proxy": "b" * 64}), 403)     # wrong secret
+            self.assertEqual(get({"X-Aemctl-Proxy": "a" * 64}), 200)     # from Traefik
+            # The normal listener still refuses that host name (DNS-rebinding guard).
+            req = urllib.request.Request(self.base + "/api/envs", headers={"Host": "lab.local"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                OPENER.open(req)
+            self.assertEqual(cm.exception.code, 403)
+        finally:
+            psrv.shutdown()
+            if os.path.exists(self.server.PROXY_SECRET_FILE):
+                os.remove(self.server.PROXY_SECRET_FILE)
+
     def test_no_config_means_no_login(self):
         st, _, body = self.req("/api/me")
         self.assertEqual(st, 200)

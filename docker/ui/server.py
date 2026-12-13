@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""aemctl web UI: a small HTTP server that drives ./aemctl.
+"""AEM Local Lab: the aemctl web UI, a small HTTP server that drives ./aemctl.
 
 Every action runs the aemctl CLI (same code path as the terminal), as a background
 "job" whose output the browser polls. Python standard library only.
@@ -9,10 +9,15 @@ Env:
   UI_LISTEN        bind address (default 127.0.0.1)
   UI_PORT          port (default 9000)
   UI_PUBLIC_HOSTS  extra Host header names accepted when bound to loopback (comma separated)
+  UI_PROXY_LISTEN, UI_PROXY_PORT  second listener for the Traefik load balancer (https://lab.local).
+                   Only requests carrying the secret header Traefik adds are served there
+                   (secret in .secrets/ui-proxy-secret), so other containers that can reach that
+                   address cannot use the UI.
 
 Sign-in: Google, when .secrets/ui-auth.json exists (./aemctl ui auth google ...); see auth.py.
 Git HTTPS credentials: managed in the UI, stored in .secrets/git-credentials; see gitcreds.py.
 """
+import hmac
 import html
 import json
 import os
@@ -52,6 +57,11 @@ RELEASE_RE = re.compile(r"^([0-9]{8}T[0-9]{6}Z-[0-9a-f]{4,40}(-[0-9]+)?|original
 LOOPBACK = os.environ.get("UI_HOST_CHECK", "1" if LISTEN in ("127.0.0.1", "localhost", "::1") else "0") == "1"
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"} | {
     h.strip() for h in os.environ.get("UI_PUBLIC_HOSTS", "").split(",") if h.strip()}
+
+PROXY_LISTEN = os.environ.get("UI_PROXY_LISTEN", "")
+PROXY_PORT = int(os.environ.get("UI_PROXY_PORT", "0") or 0)
+PROXY_SECRET_FILE = os.path.join(os.environ.get("AEMCTL_SECRETS_DIR") or os.path.join(ROOT, ".secrets"), "ui-proxy-secret")
+PROXY_HEADER = "X-Aemctl-Proxy"
 
 AUTH = Auth(os.path.join(ROOT, ".secrets", "ui-auth.json"))
 CREDS = GitCreds(ROOT)
@@ -193,7 +203,19 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError as e:
             raise BadRequest(f"Invalid JSON: {e}") from e
 
+    def proxy_ok(self):
+        """Requests on the load balancer listener must carry the secret Traefik adds."""
+        try:
+            with open(PROXY_SECRET_FILE, encoding="utf-8") as f:
+                secret = f.read().strip()
+        except OSError:
+            return False
+        got = self.headers.get(PROXY_HEADER) or ""
+        return len(secret) >= 32 and hmac.compare_digest(got.encode(), secret.encode())
+
     def host_ok(self):
+        if getattr(self.server, "proxy_only", False):
+            return self.proxy_ok()
         if not LOOPBACK:
             return True
         host = self.headers.get("Host") or ""
@@ -547,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
 
 AUTH_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · AEM Environments</title>
+<title>{title} · AEM Local Lab</title>
 <style>
   body {{ font: 15px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; margin: 0; min-height: 100vh;
          display: grid; place-items: center; background: #f6f7f9; color: #1d2330; }}
@@ -574,7 +596,12 @@ def main():
     else:
         print("No sign-in (no .secrets/ui-auth.json)", flush=True)
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
-    print(f"aemctl UI on http://{LISTEN}:{PORT}  (repo {ROOT})", flush=True)
+    print(f"AEM Local Lab on http://{LISTEN}:{PORT}  (repo {ROOT})", flush=True)
+    if PROXY_LISTEN and PROXY_PORT:
+        psrv = ThreadingHTTPServer((PROXY_LISTEN, PROXY_PORT), Handler)
+        psrv.proxy_only = True
+        threading.Thread(target=psrv.serve_forever, daemon=True).start()
+        print(f"load balancer listener on {PROXY_LISTEN}:{PROXY_PORT} (needs the {PROXY_HEADER} secret)", flush=True)
     srv.serve_forever()
 
 

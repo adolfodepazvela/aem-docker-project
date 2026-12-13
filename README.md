@@ -1,6 +1,6 @@
-# AEM Docker environments (SDK, 6.5, 6.5 LTS)
+# AEM Local Lab
 
-Isolated, named AEM environments in Docker — **AEM as a Cloud Service SDK**, **AEM 6.5** or
+AEM Local Lab runs isolated, named AEM environments in Docker — **AEM as a Cloud Service SDK**, **AEM 6.5** or
 **AEM 6.5 LTS**, chosen per environment with `--aem sdk|6.5|lts`. Each environment has an
 **Author**, a **Publish** and a **Dispatcher** container, its own network and volumes, and
 automatically assigned ports, so several environments can run side by side.
@@ -10,7 +10,9 @@ automatically assigned ports, so several environments can run side by side.
   latest AEM SDK found in `sdk/`, or the 6.5 / LTS quickstart + service pack + Forms add-on in `aem65/` / `aemlts/`
 - Dispatcher: the AEMaaCS dispatcher image from the same SDK's dispatcher tools
 - Optional **AEM Forms add-on** on Author and Publish (SDK `.far`, or the 6.5/LTS `adobe-aemfd-linux-pkg` zip)
-- One CLI: `./aemctl`, plus a web UI: `./aemctl ui`
+- One CLI: `./aemctl`, plus the **AEM Local Lab** web UI at `https://lab.local` (or `http://localhost:9000`)
+- Local HTTPS names for every environment (`https://<env>.local`) through a Traefik load balancer
+- Dispatcher config deployed from git per environment, and one shared OpenFaaS for all of them
 
 ## Prerequisites
 
@@ -57,15 +59,53 @@ Pin a version with `JDK_VERSION=21.0.13.0.3 ./aemctl build`. The build fails if 
 See [AEM 6.5 and AEM 6.5 LTS](#aem-65-and-aem-65-lts) below: put the quickstart jar, `license.properties`,
 service pack and Forms add-on in `aem65/` or `aemlts/`, then `./aemctl create <name> --aem 6.5` (or `lts`).
 
-## Quick start
+## Install
+
+Steps 1-3 once per computer, then create environments. Each command is run in the project folder.
+
+**1. Docker and the host tools**
+
+- Oracle Linux 8+: `sudo ./scripts/setup-host.sh` (Docker CE, Compose v2, jq, ...). Check only:
+  `./scripts/setup-host.sh --check`.
+- macOS: install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and give it at least
+  8 GB of memory per environment you run at once (*Settings > Resources*); `jq`: `brew install jq`.
+  `openssl` comes with macOS.
+
+**2. The AEM and Java files** (they need logins, so they are never downloaded automatically)
 
 ```bash
-sudo ./scripts/setup-host.sh        # once per host
-cp ~/Downloads/aem-sdk-*.zip sdk/   # plus the Oracle JDK file in the repo root
-./aemctl create dev                 # builds images on first use, starts, waits until ready
+cp ~/Downloads/aem-sdk-*.zip sdk/          # see "Get the AEM SDK"
+cp ~/Downloads/jdk-21*_linux-*_bin.* jdk/  # see "Get Oracle JDK 21"
 ```
 
-Then open <http://localhost:4502> (admin / admin).
+AEM 6.5 / 6.5 LTS: see [AEM 6.5 and AEM 6.5 LTS](#aem-65-and-aem-65-lts).
+
+**3. HTTPS names and AEM Local Lab** (recommended)
+
+```bash
+./aemctl domains on      # Traefik load balancer + names in /etc/hosts (asks for your password)
+./aemctl domains trust   # trust the local HTTPS certificates, once per computer (asks for your password)
+./aemctl ui start        # AEM Local Lab, the web UI
+```
+
+Open **<https://lab.local>** (also <http://localhost:9000>). Restart the browser if it was open during
+`domains trust`; Firefox needs one more setting (see [Local domains](#local-domains-envlocal-https)).
+Skip `domains on`/`trust` if you do not want local names: the UI then is on <http://localhost:9000> only.
+
+**4. An environment**
+
+```bash
+./aemctl create dev      # builds images on first use, starts, waits until ready (or: New environment in the UI)
+./aemctl domains sync    # adds the new names to /etc/hosts (asks for your password)
+```
+
+Then open <https://author.dev.local> (admin / admin), <https://publish.dev.local> and <https://dev.local>
+(dispatcher). Without local domains: <http://localhost:4502>.
+
+**Optional:** private git repositories for dispatcher deploys ([Git credentials](#private-repositories)),
+Google sign-in for the UI ([Google sign-in](#google-sign-in)), the shared [OpenFaaS](#openfaas-one-for-all-environments).
+
+**Updating:** `git pull`, then `./aemctl ui restart` (and `./aemctl domains sync` if the release notes say so).
 
 ## CLI reference
 
@@ -122,14 +162,14 @@ Then open <http://localhost:4502> (admin / admin).
 | `AEMCTL_BAKE_JVM_OPTS` | `-Xms1g -Xmx4g` | heap while the 6.5/LTS image build runs AEM |
 | `AEMCTL_BAKE_TIMEOUT` | `5400` | seconds each wait inside the 6.5/LTS image build may take |
 
-## Web UI
+## Web UI: AEM Local Lab
 
 ```bash
-./aemctl ui            # http://127.0.0.1:9000
+./aemctl ui            # https://lab.local (with local domains on) and http://localhost:9000
 ./aemctl ui stop
 ```
 
-A browser dashboard for the same operations as the CLI: every environment with its state, ports
+AEM Local Lab is a browser dashboard for the same operations as the CLI: every environment with its state, ports
 (links to Author, Publish, Dispatcher), Forms and per-service readiness (auto-refresh); **create**
 (name, **AEM version: SDK / 6.5 / 6.5 LTS**, heap, packages folder, Forms, dispatcher, debug, base port), **start / stop / restart**
 (the whole environment, or one service with the small buttons on each row),
@@ -145,7 +185,15 @@ How it runs: a small container `aem-sdk-ui` (Docker CLI + Python standard librar
 `docker/ui/`) with the Docker socket and this repo mounted at the same path. On Linux it uses host
 networking (so port allocation sees host ports) and runs as your user. No extra host software needed.
 
-- **No login by default.** It listens on `127.0.0.1` only. Turn on [Google sign-in](#google-sign-in)
+**HTTPS at `https://lab.local`:** with [local domains](#local-domains-envlocal-https) on, the Traefik load
+balancer serves the UI at `https://lab.local` with the same local certificates, and `http://` redirects
+to it. Traefik reaches the UI on a second port (9001, the UI port + 1) on its own network `aem-lab`
+(on Linux, that network's gateway address, because the UI uses the host network). On that port the UI
+only answers requests carrying a secret header that Traefik adds (`.secrets/ui-proxy-secret`), so
+AEM or other containers cannot use the UI by going around Traefik. `http://localhost:9000` keeps
+working. Linux with firewalld: allow the `aem-lab` network to reach port 9001 if `lab.local` gives 502.
+
+- **No login by default.** It listens on `127.0.0.1` only (`lab.local` is on `127.0.0.1` too). Turn on [Google sign-in](#google-sign-in)
   before you expose it: without it, anyone who can reach the port can control Docker on the host and
   use the git credentials. Over SSH a tunnel also works: `ssh -L 9000:127.0.0.1:9000 user@server`.
 - Basic browser protections: POSTs need an `X-Requested-With` header (blocks cross-site forms), and on
@@ -186,6 +234,8 @@ started them (shown under *Activity* and in `./aemctl ui logs`).
    ./aemctl ui auth off                       # back to no login (then ./aemctl ui restart)
    ```
 
+With sign-in on, use the sign-in URL (`--url`): Google does not accept `.local` addresses as redirect
+URIs, so `https://lab.local` sends you on to that URL.
 Google accepts `http://` redirect URIs only for `localhost`. To reach the UI from other machines, put
 it behind an HTTPS reverse proxy with a real host name, keep the UI on `127.0.0.1`, and use that name:
 `--url https://aem.example.com` (the redirect URI becomes `https://aem.example.com/auth/callback`;
@@ -558,7 +608,7 @@ docker/aem/bake.sh           installs service pack / Forms in a container; commi
 docker/aem/start.sh          container entrypoint (packages, Forms ordering, JVM/debug options)
 docker/aem/forms-native.sh   native OS libraries for the AEM Forms add-on
 docker/dispatcher/Dockerfile SDK dispatcher image + SDK helper scripts
-docker/ui/                   web UI: Dockerfile, server.py, auth.py (Google sign-in), gitcreds.py, index.html
+docker/ui/                   AEM Local Lab web UI: Dockerfile, server.py, auth.py (Google sign-in), gitcreds.py, index.html
                              (Python standard library only)
 dispatcher/src/              default dispatcher config (flexible mode)
 templates/docker-compose.yml.tmpl

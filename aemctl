@@ -29,7 +29,7 @@ PKG_TIMEOUT="${AEMCTL_PKG_TIMEOUT:-600}"       # extra seconds for packages once
 
 usage() {
   cat <<'EOF'
-aemctl - isolated AEM environments in Docker: AEM SDK (Cloud Service), AEM 6.5 or AEM 6.5 LTS
+aemctl - AEM Local Lab: isolated AEM environments in Docker (AEM SDK / Cloud Service, 6.5, 6.5 LTS)
 
 Usage:
   ./aemctl build [--aem sdk|6.5|lts] [--sdk <zip>] [--no-forms]
@@ -51,7 +51,9 @@ Usage:
   ./aemctl status [<name>]                health of each service + URLs
   ./aemctl list                           all environments, ports, state
   ./aemctl logs <name> [author|publish|dispatcher] [-f] [--tail N]
-  ./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]   web UI
+  ./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]
+                                          AEM Local Lab, the web UI: http://localhost:9000, and
+                                          https://lab.local when local domains are on
         [--git-ssh] [--git-credentials FILE]   git access for dispatcher deploys from the UI
                                           (HTTPS tokens can also be added in the UI: Git credentials)
   ./aemctl ui auth google --client-id ID --allow EMAIL|DOMAIN [--allow ...] [--url URL]
@@ -699,8 +701,8 @@ cmd_destroy() {
 }
 
 # --- web UI ------------------------------------------------------------------------
-UI_CONTAINER="aem-sdk-ui"
-UI_IMAGE="aem-sdk-ui:local"
+UI_CONTAINER="${AEMCTL_UI_CONTAINER:-aem-sdk-ui}"
+UI_IMAGE="${AEMCTL_UI_IMAGE:-aem-sdk-ui:local}"
 
 UI_AUTH_FILE="$ROOT/.secrets/ui-auth.json"
 
@@ -815,7 +817,7 @@ cmd_ui() {
       return 0 ;;
     status)
       if [ "$(ctr_state "$UI_CONTAINER")" = running ]; then
-        ok "web UI running: $($DOCKER inspect --format '{{index .Config.Labels "aemctl.ui.url"}}' "$UI_CONTAINER")"
+        ok "AEM Local Lab running: $($DOCKER inspect --format '{{index .Config.Labels "aemctl.ui.url"}}' "$UI_CONTAINER")$(domains_enabled && echo " and $(domains_url "$(lab_host)")")"
       else
         echo "web UI is not running (./aemctl ui start)"
       fi
@@ -827,7 +829,9 @@ cmd_ui() {
   $DOCKER build -q -t "$UI_IMAGE" -f "$ROOT/docker/ui/Dockerfile" "$ROOT/docker/ui" >/dev/null || die "UI image build failed"
   $DOCKER rm -f "$UI_CONTAINER" >/dev/null 2>&1 || true
 
-  local hostcheck=0 url
+  local hostcheck=0 url pport="${AEMCTL_UI_PROXY_PORT:-$((port + 1))}" plisten
+  lab_network_ensure
+  ui_proxy_secret >/dev/null
   case "$listen" in 127.0.0.1|localhost|::1) hostcheck=1 ;; esac
   if [ "$listen" = 0.0.0.0 ]; then url="http://${AEMCTL_HOST_NAME:-$(hostname)}:$port"; else url="http://$listen:$port"; fi
   # Repo at the same absolute path, plus the Docker socket. label=disable: no SELinux relabel of the repo.
@@ -837,6 +841,10 @@ cmd_ui() {
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "$ROOT:$ROOT" -w "$ROOT" \
     -e AEMCTL_ROOT="$ROOT" -e UI_PORT="$port" -e UI_HOST_CHECK="$hostcheck" -e AEMCTL_IN_CONTAINER=1
+  local v
+  for v in AEMCTL_SECRETS_DIR AEMCTL_TLS_DIR AEMCTL_ENVS_DIR AEMCTL_BUILD_DIR AEMCTL_PROXY_CONTAINER AEMCTL_LAB_NETWORK AEMCTL_UI_CONTAINER; do
+    [ -z "${!v:-}" ] || set -- "$@" -e "$v=${!v}"
+  done
   local d
   for d in ${AEMCTL_UI_MOUNTS:-}; do   # extra folders (e.g. package folders outside the repo)
     d="$(abs_dir "$d")"; set -- "$@" -v "$d:$d"
@@ -848,9 +856,16 @@ cmd_ui() {
     local gid
     gid="$(stat -c %g /var/run/docker.sock 2>/dev/null || echo 0)"
     set -- "$@" --network host -e UI_LISTEN="$listen" --user "$(id -u):$(id -g)" --group-add "$gid"
+    # Load balancer listener on the aem-lab gateway address (reachable by Traefik on that network).
+    plisten="$($DOCKER network inspect --format '{{(index .IPAM.Config 0).Gateway}}' "$LAB_NETWORK" 2>/dev/null)"
+    [ -n "$plisten" ] || die "Could not read the address of network $LAB_NETWORK"
+    set -- "$@" -e UI_PROXY_LISTEN="$plisten" -e UI_PROXY_PORT="$pport" --label "aemctl.ui.proxy=$plisten:$pport"
   else
     # Docker Desktop: publish the port; mkdir lock to match aemctl on the macOS host (no flock there).
     set -- "$@" -p "$listen:$port:$port" -e UI_LISTEN=0.0.0.0 -e AEMCTL_FORCE_MKDIR_LOCK=1
+    # Load balancer listener: only on network aem-lab (not published), where Traefik reaches it.
+    set -- "$@" --network "$LAB_NETWORK" -e UI_PROXY_LISTEN=0.0.0.0 -e UI_PROXY_PORT="$pport" \
+      --label "aemctl.ui.proxy=$UI_CONTAINER:$pport"
   fi
   # The host's /etc/hosts, read-only: the UI shows whether local domain names are in it.
   if [ "${AEMCTL_IN_CONTAINER:-0}" != 1 ] && [ -f /etc/hosts ]; then
@@ -877,11 +892,18 @@ cmd_ui() {
     set -- "$@" -v "$gitcred:/run/aemctl/git-credentials:ro" -e AEMCTL_GIT_CREDENTIALS=/run/aemctl/git-credentials
   fi
   $DOCKER run "$@" "$UI_IMAGE" >/dev/null || die "Could not start the web UI container"
+  domains_refresh --quiet
   if [ -f "$UI_AUTH_FILE" ]; then
     url="$(jq -r .public_url "$UI_AUTH_FILE")"
-    ok "web UI: $url   (Google sign-in; stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
+    ok "AEM Local Lab: $url   (Google sign-in; stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
   else
-    ok "web UI: $url   (stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
+    if domains_enabled; then
+      ok "AEM Local Lab: $(domains_url "$(lab_host)")   (also $url; stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
+      domains_hosts_in_sync || warn "Add lab.$DOMAIN_SUFFIX to /etc/hosts once: ./aemctl domains sync"
+    else
+      ok "AEM Local Lab: $url   (stop: ./aemctl ui stop, logs: ./aemctl ui logs)"
+      echo "     For https://lab.$DOMAIN_SUFFIX: ./aemctl domains on && ./aemctl domains trust"
+    fi
     if [ "$hostcheck" = 0 ]; then
       warn "The UI has no login and listens on $listen: anyone who can reach port $port can control Docker on this host."
       warn "...and use the git credentials given to the UI. Turn on sign-in: ./aemctl ui auth google (see README)."

@@ -7,7 +7,7 @@ setup() {
   export AEMCTL_ENVS_DIR="$BATS_TEST_TMPDIR/envs"
   export AEMCTL_BUILD_DIR="$BATS_TEST_TMPDIR/build"
   export AEMCTL_NO_CONTAINER_PORTS=1 AEMCTL_LISTEN_CMD=true
-  export AEMCTL_TLS_DIR="$BATS_TEST_TMPDIR/tls"
+  export AEMCTL_TLS_DIR="$BATS_TEST_TMPDIR/tls" AEMCTL_SECRETS_DIR="$BATS_TEST_TMPDIR/secrets"
   unset DOCKER AEMCTL_IN_CONTAINER AEMCTL_HOSTS_FILE_RO
   # shellcheck source=/dev/null
   . "$ROOT/scripts/lib/common.sh"
@@ -52,6 +52,25 @@ mkenv() {  # mkenv NAME DISPATCHER(true|false)
   if command -v python3 >/dev/null && python3 -c 'import yaml' 2>/dev/null; then
     python3 -c 'import sys, yaml; d = yaml.safe_load(sys.stdin); assert "author-dev-local" in d["http"]["routers"]' <<<"$output"
   fi
+}
+
+@test "lab.local reaches the web UI only with the secret header, and only when it runs" {
+  mkenv dev true
+  run domains_routes
+  [[ "$output" == *"lab.local ui-off"* ]]
+  run domains_traefik_conf "$(domains_routes)"
+  [[ "$output" != *"Host(\`lab.local\`)"* ]]
+  [[ "$output" != *"X-Aemctl-Proxy"* ]]
+  [ "$(route_label lab.local ui-off)" = "AEM Local Lab - not running (./aemctl ui start)" ]
+  lab_target() { echo "aem-sdk-ui:9001"; }
+  run domains_traefik_conf "$(domains_routes)"
+  [[ "$output" == *'rule: "Host(`lab.local`)"'* ]]
+  [[ "$output" == *"middlewares: [lab-proxy-secret]"* ]]
+  [[ "$output" == *"X-Aemctl-Proxy: \"$(cat "$AEMCTL_SECRETS_DIR/ui-proxy-secret")\""* ]]
+  [[ "$output" == *'- url: "http://aem-sdk-ui:9001"'* ]]
+  [ "$(wc -c < "$AEMCTL_SECRETS_DIR/ui-proxy-secret" | tr -d ' ')" = 64 ]
+  [ "$(stat -f %Lp "$AEMCTL_SECRETS_DIR/ui-proxy-secret" 2>/dev/null || stat -c %a "$AEMCTL_SECRETS_DIR/ui-proxy-secret")" = 600 ]
+  [ "$(route_label lab.local aem-sdk-ui:9001)" = "AEM Local Lab (web UI)" ]
 }
 
 @test "local CA is limited to .local names and signs one certificate for all names" {
