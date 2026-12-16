@@ -68,6 +68,7 @@ Usage:
                                           deploy, verify (automatic rollback); settings are saved
   ./aemctl dispatcher rollback <name> [--to RELEASE|original]
   ./aemctl dispatcher history <name>      deployed releases and results
+  ./aemctl dispatcher flush <name> [--path /content/...]   clear the dispatcher cache
   ./aemctl domains on [--port 80] [--https-port 443] | off | sync | status
                                           https://author.<name>.local, publish.<name>.local,
                                           <name>.local (dispatcher), traefik.local: a Traefik load

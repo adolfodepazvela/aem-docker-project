@@ -124,6 +124,7 @@ Google sign-in for the UI ([Google sign-in](#google-sign-in)), the shared [OpenF
 ./aemctl dispatcher deploy <name> [--repo URL] [--ref BRANCH|TAG|COMMIT] [--path FOLDER] [--validate-only]
 ./aemctl dispatcher rollback <name> [--to RELEASE|original]
 ./aemctl dispatcher history <name> [--json]
+./aemctl dispatcher flush <name> [--path /content/...]   clear the cache (all, or one path)
 ./aemctl ui [start|stop|restart|status|logs] [--port 9000] [--listen 127.0.0.1]
             [--git-ssh] [--git-credentials FILE]
 ./aemctl ui auth google|allow|deny|status|off            Google sign-in for the web UI
@@ -173,12 +174,13 @@ Google sign-in for the UI ([Google sign-in](#google-sign-in)), the shared [OpenF
 ```
 
 AEM Local Lab is a browser dashboard for the same operations as the CLI: every environment with its state, ports
-(links to Author, Publish, Dispatcher), Forms and per-service readiness (auto-refresh); **create**
+(links to Author, Publish, Dispatcher: the `.local` name when local domains are on, with `localhost:<port>` under it), Forms and per-service readiness (auto-refresh); **create**
 (name, **AEM version: SDK / 6.5 / 6.5 LTS**, heap, packages folder, Forms, dispatcher, debug, base port), **start / stop / restart**
 (the whole environment, or one service with the small buttons on each row),
 **logs** (author / publish / dispatcher, auto-refresh), **install package** (upload a zip),
 **destroy** (type the name to confirm, optional keep-data), **dispatcher config** (deploy from git,
-history, rollback; see [Dispatcher pipeline](#dispatcher-pipeline-deploy-from-git)), **git credentials**
+history, rollback; see [Dispatcher pipeline](#dispatcher-pipeline-deploy-from-git)), **flush cache**
+(the whole dispatcher cache, or one path; see [Dispatcher cache](#dispatcher-cache-flush)), **git credentials**
 (HTTPS tokens for private repositories), **local domains** (see [Local domains](#local-domains-envlocal-https)),
 the shared **OpenFaaS** panel (see [OpenFaaS](#openfaas-one-for-all-environments)) and **build images** (pick the AEM version).
 The header shows what is built for each AEM version. Each action runs
@@ -387,6 +389,7 @@ The server is `mcp/aemctl_mcp.py` (Python 3.6+, standard library only, stdio). I
 | `start_environment`, `restart_environment`, `stop_environment` | whole environment or one service |
 | `environment_logs` | recent lines of author, publish or dispatcher, optional filter |
 | `install_package`, `deploy_dispatcher`, `dispatcher_history`, `build_images` | packages, dispatcher config from git, images |
+| `flush_dispatcher_cache` | clear an environment's dispatcher cache (all, or one path) |
 | `destroy_environment` | needs `confirm_name` = the name (the assistant has to ask you first) |
 | `get_job`, `list_jobs` | progress of long operations |
 | `domains_status`, `logging_status` | local HTTPS names, log analysis |
@@ -590,6 +593,19 @@ the container applies it the same way the SDK's `docker_run.sh` does, with `AEM_
   (validator, `httpd -t` in the image, immutability check). Log: `.build/validate-dispatcher.log`.
 - After editing the config: `./aemctl restart <name>` (or `docker restart aem-<name>-dispatcher`).
 - Do not edit files marked "DO NOT EDIT" (immutable); the validator rejects changes to them.
+
+### Dispatcher cache (flush)
+
+The dispatcher caches pages in its docroot (`/mnt/var/www/html` in the container). To clear it, use
+**Flush cache** on the environment card in the web UI, the `flush_dispatcher_cache` MCP tool, or:
+
+```bash
+./aemctl dispatcher flush myenv                          # delete the whole cache
+./aemctl dispatcher flush myenv --path /content/site/en  # en.html, en.model.json, en/ ... only
+```
+
+A path removes that path, its folder and its selector/extension variants. The dispatcher must be
+running; the cache refills from publish on the next requests.
 
 ### Dispatcher pipeline (deploy from git)
 

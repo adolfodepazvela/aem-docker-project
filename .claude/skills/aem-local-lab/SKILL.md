@@ -44,6 +44,7 @@ Memory: about 8 GB per environment at `--memory 4g` (two JVMs). Suggest `--memor
 | Logs | `environment_logs {name, service, tail, grep}` | `./aemctl logs <name> author --tail 300` |
 | Install a package | `install_package {name, package}` (job) | `./aemctl install <name> <file.zip>` |
 | Dispatcher config from git | `deploy_dispatcher {name, repo, ref, path}` (job) | `./aemctl dispatcher deploy <name> --repo URL --ref main --path dispatcher/src` |
+| Flush the dispatcher cache | `flush_dispatcher_cache {name, path?}` | `./aemctl dispatcher flush <name> [--path /content/site/en]` |
 | Logs of all environments in Grafana | `logging_status` | `./aemctl logging on`, then https://logs.local |
 | Delete | `destroy_environment` (job) | `./aemctl destroy <name> [--keep-data]` |
 

@@ -106,6 +106,8 @@ input[type=text], input[type=number], select { font: inherit; padding: 7px 9px; 
 .err { color: var(--bad); font-size: 13px; min-height: 1em; }
 .tabs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .tabs button.on { border-color: var(--accent); color: var(--accent); }
+table.svc .alt { font-size: 11px; color: var(--muted); }
+table.svc .alt a { color: var(--muted); }
 .disp-line { font-size: 12px; color: var(--muted); padding: 0 4px 6px; }
 .disp-line code, table.hist code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 table.hist { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -203,6 +205,21 @@ table.creds td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-a
       <label class="check"><input type="checkbox" id="build-forms" checked> Include the AEM Forms add-on images</label>
     </div>
     <div class="dlg-foot"><button value="cancel">Cancel</button><button value="ok" class="primary">Build</button></div>
+  </form>
+</dialog>
+
+<!-- Flush dispatcher cache -->
+<dialog id="dlg-flush" class="narrow">
+  <form id="form-flush" method="dialog">
+    <div class="dlg-head"><h3>Flush dispatcher cache · <span id="flush-name"></span></h3></div>
+    <div class="dlg-body">
+      <label>Path <span class="hint">(optional)</span>
+        <input type="text" name="path" placeholder="/content/site/en" autocomplete="off" spellcheck="false">
+        <span class="hint">Leave empty to delete the whole cache. A path also removes its folder and its
+          selector/extension variants (<code>en.html</code>, <code>en.model.json</code>, <code>en/</code>).</span></label>
+      <div class="err" id="flush-err"></div>
+    </div>
+    <div class="dlg-foot"><button type="button" onclick="$('#dlg-flush').close()">Cancel</button><button class="primary" value="flush">Flush</button></div>
   </form>
 </dialog>
 
@@ -455,7 +472,9 @@ function svcRow(env, svc, label, port, st) {
   const dom = domainFor(env.name, svc);
   const base = dom || `http://${host}:${port}`;
   const shown = dom ? dom.replace(/^https?:\/\//, "") : `${host}:${port}`;
-  const link = container === "running" ? `<a href="${esc(base)}${path}" target="_blank" rel="noopener" title="${esc(host)}:${port}">${esc(shown)}</a>` : `<span class="meta">${esc(shown)}</span>`;
+  const on = container === "running";
+  const link = (on ? `<a href="${esc(base)}${path}" target="_blank" rel="noopener">${esc(shown)}</a>` : `<span class="meta">${esc(shown)}</span>`)
+    + (dom ? `<div class="alt">${on ? `<a href="http://localhost:${port}${path}" target="_blank" rel="noopener">localhost:${port}</a>` : `localhost:${port}`}</div>` : "");
   const r = container === "running" ? (s ? s.readiness : null) : container;
   return `<tr><td>${label}</td><td>${link}</td><td style="text-align:right">${readinessBadge(r)}</td><td class="svc-act">${svcButtons(env, svc, label, container)}</td></tr>`;
 }
@@ -537,6 +556,23 @@ $("#form-disp").addEventListener("submit", async ev => {
   } catch (e) { $("#disp-err").textContent = e.message; }
 });
 
+// ---------- dispatcher cache flush
+let flushTarget = null;
+function openFlush(name) {
+  flushTarget = name;
+  $("#flush-name").textContent = name; $("#flush-err").textContent = "";
+  $("#form-flush").reset();
+  $("#dlg-flush").showModal();
+}
+$("#form-flush").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const path = ev.target.path.value.trim();
+  try {
+    const j = await api(`/api/envs/${flushTarget}/dispatcher-flush`, { method: "POST", json: path ? { path } : {} });
+    $("#dlg-flush").close(); refreshEnvs(); refreshJobs(); showJob(j.id);
+  } catch (e) { $("#flush-err").textContent = e.message; }
+});
+
 function renderEnvs() {
   const el = $("#envs");
   if (!state.envs.length) {
@@ -572,6 +608,7 @@ function renderEnvs() {
         ${state.logging && state.logging.state === "running" ? `<a class="btn" href="${esc(state.logging.dashboard)}?var-env=${encodeURIComponent(e.name)}" target="_blank" rel="noopener">Analyse logs</a>` : ""}
         <button ${dis || (running ? "" : "disabled")} onclick="openInstall('${e.name}')">Install package</button>
         ${dispEnabled(e) ? `<button ${dis} onclick="openDisp('${e.name}')">Dispatcher config</button>` : ""}
+        ${dispEnabled(e) ? `<button ${dis || (e.containers && e.containers.dispatcher === "running" ? "" : "disabled")} title="Delete the dispatcher's cached files" onclick="openFlush('${e.name}')">Flush cache</button>` : ""}
         <button ${dis} class="danger" onclick="openDestroy('${e.name}')">Destroy</button>
       </div>
     </article>`;

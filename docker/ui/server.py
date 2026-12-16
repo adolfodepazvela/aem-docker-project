@@ -51,6 +51,7 @@ GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/+-]{1,200}$")
 GIT_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]{1,300}$")
 FN_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 STACK_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.ya?ml$")
+FLUSH_PATH_RE = re.compile(r"^/[A-Za-z0-9._~@+/-]{0,300}$")
 RELEASE_RE = re.compile(r"^([0-9]{8}T[0-9]{6}Z-[0-9a-f]{4,40}(-[0-9]+)?|original)$")
 
 # Host-header check (DNS-rebinding guard) when the UI is only meant for this machine.
@@ -452,6 +453,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(self.install(name, q).to_json(), 202)
             if action == "dispatcher-deploy":
                 return self.send_json(start_job("dispatcher", name, self.disp_deploy(name, self.read_json())).to_json(), 202)
+            if action == "dispatcher-flush":
+                body = self.read_json()
+                args = ["dispatcher", "flush", name]
+                path = str((body.get("path") if isinstance(body, dict) else "") or "").strip()
+                if path and path != "/":
+                    segs = path.rstrip("/").split("/")[1:]
+                    if not FLUSH_PATH_RE.match(path) or any(x in ("", ".", "..") for x in segs):
+                        raise BadRequest("Cache path must be absolute, like /content/site/en")
+                    args += ["--path", path]
+                return self.send_json(start_job("flush", name, args).to_json(), 202)
             if action == "dispatcher-rollback":
                 body = self.read_json()
                 args = ["dispatcher", "rollback", name]

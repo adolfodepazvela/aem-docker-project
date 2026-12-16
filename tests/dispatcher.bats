@@ -35,6 +35,18 @@ make_repo() {
 
 # --- input checks -------------------------------------------------------------------
 
+@test "cache flush paths are checked" {
+  disp_valid_flush_path /
+  disp_valid_flush_path /content/site/en
+  disp_valid_flush_path /etc.clientlibs/site
+  run disp_valid_flush_path content/site; [ "$status" -ne 0 ]
+  run disp_valid_flush_path /content/../etc; [ "$status" -ne 0 ]
+  run disp_valid_flush_path /content/./x; [ "$status" -ne 0 ]
+  run disp_valid_flush_path /content//x; [ "$status" -ne 0 ]
+  run disp_valid_flush_path '/a b'; [ "$status" -ne 0 ]
+  run disp_valid_flush_path '/x;rm'; [ "$status" -ne 0 ]
+}
+
 @test "repository URLs are checked" {
   disp_valid_repo https://github.com/org/site.git
   disp_valid_repo ssh://git@github.com:22/org/site.git

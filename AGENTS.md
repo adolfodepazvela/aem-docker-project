@@ -10,8 +10,8 @@ AEM 6.5 LTS) in Docker, driven by one CLI, `./aemctl`. See README.md for everyth
 - Without MCP: run `./aemctl` from the repo root. `./aemctl help` lists the commands; machine-readable
   output: `./aemctl list --json`, `./aemctl status <name> --json`.
 - Workflow and rules: `.claude/skills/aem-local-lab/SKILL.md` (create, status, logs, packages,
-  dispatcher deploys). In short: creating/starting AEM takes 5-20 minutes; destroy only after the user
-  confirmed the environment by name; never run the sudo commands (`domains on|sync|trust`) yourself.
+  dispatcher deploys, dispatcher cache flush). In short: creating/starting AEM takes 5-20 minutes;
+  destroy only after the user confirmed the environment by name; never run the sudo commands (`domains on|sync|trust`) yourself.
 
 ## Changing the code
 

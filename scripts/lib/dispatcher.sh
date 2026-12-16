@@ -476,10 +476,54 @@ disp_status() {
      end)'
 }
 
+# --- cache flush ---------------------------------------------------------------------------------
+# disp_valid_flush_path PATH: absolute cache path such as /content/site/en (no .., no //).
+disp_valid_flush_path() {
+  printf '%s' "$1" | grep -Eq '^/[A-Za-z0-9._~@+/-]*$' || return 1
+  case "$1/" in *//*|*/../*|*/./*) [ "$1" = / ] ;; *) return 0 ;; esac
+}
+
+# disp_flush NAME [--path /content/...]: delete cached files from the dispatcher docroot.
+# Without --path the whole cache goes; with it, that path, its folder and its selector/extension
+# variants (/content/site/en -> en/, en.html, en.model.json ...).
+disp_flush() {
+  local name="${1:-}" path="" c n
+  [ -n "$name" ] && [ "${name#-}" = "$name" ] || die "Usage: ./aemctl dispatcher flush <name> [--path /content/...]"
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --path) path="${2:-}"; shift 2 || die "--path needs a value" ;;
+      *) die "Unknown option: $1" ;;
+    esac
+  done
+  _disp_need "$name"
+  if [ -n "$path" ]; then
+    [ "$path" = / ] || path="${path%/}"
+    disp_valid_flush_path "$path" || die "Invalid --path '$path': use an absolute path like /content/site/en"
+    [ "$path" != / ] || path=""
+  fi
+  detect_runtime
+  c="$(ctr_name "$name" dispatcher)"
+  [ "$(ctr_state "$c")" = running ] || die "The dispatcher of '$name' is not running."
+  # shellcheck disable=SC2016  # expanded inside the container
+  n="$($DOCKER exec "$c" sh -c '
+    d="${DOCROOT:-/mnt/var/www/html}"; p="$1"
+    [ -d "$d" ] || { echo 0; exit 0; }
+    if [ -z "$p" ]; then
+      n=$(find "$d" -mindepth 1 -type f | wc -l); find "$d" -mindepth 1 -delete
+    else
+      t="$d$p"; n=$(find "$t" "$t".* -type f 2>/dev/null | wc -l); rm -rf -- "$t" "$t".*
+    fi
+    echo $n' sh "$path")" || die "Could not flush the dispatcher cache of '$name'."
+  n="$(printf '%s' "$n" | tr -d ' \n')"
+  ok "Flushed the dispatcher cache of '$name'${path:+ under $path}: ${n:-0} file(s) removed"
+}
+
 cmd_dispatcher() {
   local sub="${1:-}"; shift || true
   case "$sub" in
     deploy) disp_deploy "$@" ;;
+    flush) disp_flush "$@" ;;
     rollback) disp_rollback "$@" ;;
     status|history) disp_status "$@" ;;
     ''|help|-h|--help) usage_dispatcher ;;
@@ -495,5 +539,6 @@ Dispatcher config pipeline (fetch -> validate -> deploy -> verify, with automati
         the values are saved per environment, so later runs need only the name
   ./aemctl dispatcher rollback <name> [--to RELEASE|original]   previous deployed config by default
   ./aemctl dispatcher history <name> [--json]                   source, active release, history
+  ./aemctl dispatcher flush <name> [--path /content/...]        delete cached files (all, or one path)
 EOF
 }

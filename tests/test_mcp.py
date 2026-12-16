@@ -23,6 +23,7 @@ case "$1" in
   stop) echo "stopped $2" ;;
   logs) printf 'line one\nERROR boom\nline three\n' ;;
   destroy) echo "destroyed $2" ;;
+  dispatcher) echo "flushed $*" ;;
   start) echo "fail on purpose" >&2; exit 3 ;;
   *) echo '{}' ;;
 esac
@@ -109,12 +110,25 @@ class MCPTest(unittest.TestCase):
                ("create_environment", {"name": "x", "evil": 1}), ("environment_logs", {"name": "dev", "service": "db"}),
                ("deploy_dispatcher", {"name": "dev", "repo": "--upload-pack=x"}),
                ("deploy_dispatcher", {"name": "dev", "path": "../../etc"}),
+               ("flush_dispatcher_cache", {"name": "dev", "path": "content/site"}),
+               ("flush_dispatcher_cache", {"name": "dev", "path": "/content/../etc"}),
+               ("flush_dispatcher_cache", {"name": "dev", "path": "/x;rm -rf /"}),
                ("install_package", {"name": "dev", "package": "/etc/passwd"}),
                ("get_job", {"job_id": "../../x"})]
         for tool, args in bad:
             self.assertTrue(self.call(tool, **args)["isError"], (tool, args))
         with open(os.path.join(self.root, "calls.log")) as f:
             self.assertNotIn("create", f.read())
+
+    def test_flush_dispatcher_cache(self):
+        r = self.call("flush_dispatcher_cache", name="dev")
+        self.assertFalse(r["isError"], r)
+        r = self.call("flush_dispatcher_cache", name="dev", path="/content/site/en")
+        self.assertFalse(r["isError"], r)
+        with open(os.path.join(self.root, "calls.log")) as f:
+            calls = f.read()
+        self.assertIn("dispatcher flush dev\n", calls)
+        self.assertIn("dispatcher flush dev --path /content/site/en", calls)
 
     def test_destroy_needs_confirmation(self):
         r = self.call("destroy_environment", name="dev", confirm_name="")

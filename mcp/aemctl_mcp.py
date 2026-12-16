@@ -26,13 +26,14 @@ import uuid
 ROOT = os.path.realpath(os.environ.get("AEMCTL_ROOT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 CLI = shlex.split(os.environ.get("AEMCTL_MCP_CLI", "./aemctl"))
 JOBS_DIR = os.path.join(ROOT, ".build", "mcp", "jobs")
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 MEM_RE = re.compile(r"^[0-9]+[mMgG]$")
 GIT_URL_RE = re.compile(r"^(https://[^\s:@]+(:[0-9]+)?/\S+|ssh://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._~/-]+)$")
 GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/+-]{1,200}$")
 GIT_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]{1,300}$")
+FLUSH_PATH_RE = re.compile(r"^/[A-Za-z0-9._~@+/-]{0,300}$")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SERVICES = ["author", "publish", "dispatcher"]
 
@@ -289,6 +290,22 @@ def t_dispatcher(a):
     return start_job("dispatcher", n, args)
 
 
+def t_flush(a):
+    n = existing_env(a)
+    args = ["dispatcher", "flush", n]
+    path = a.get("path") or ""
+    if not isinstance(path, str):
+        raise ToolError("'path' must be a string")
+    path = path.strip()
+    if path and path != "/":
+        segs = path.rstrip("/").split("/")[1:]
+        if not FLUSH_PATH_RE.match(path) or any(x in ("", ".", "..") for x in segs):
+            raise ToolError("'path' must be an absolute cache path like /content/site/en")
+        args += ["--path", path]
+    out, err = run(args, timeout=60)
+    return {"output": (out + err).strip()}
+
+
 def t_dispatcher_history(a):
     out, err = run(["dispatcher", "history", existing_env(a)], timeout=60)
     return {"history": (out + err).strip()}
@@ -385,6 +402,12 @@ TOOLS = [
           "ref": {"type": "string", "description": "Branch, tag or commit"},
           "path": {"type": "string", "description": "Folder of the dispatcher config in the repo, e.g. dispatcher/src"},
           "validate_only": {"type": "boolean", "default": False}}, ["name"], CHANGE),
+    tool("flush_dispatcher_cache", "Flush dispatcher cache",
+         "Delete cached files from an environment's dispatcher: the whole cache, or one path (its folder and its "
+         "selector/extension variants, e.g. /content/site/en -> en.html, en.model.json, en/). Returns when done.",
+         t_flush, {"name": NAME, "path": {"type": "string", "description": "Optional cache path, e.g. /content/site/en; "
+                                                                        "omit to flush everything"}},
+         ["name"], CHANGE),
     tool("dispatcher_history", "Dispatcher deploy history",
          "Deployed dispatcher config releases and their results.", t_dispatcher_history, {"name": NAME}, ["name"]),
     tool("destroy_environment", "Destroy environment",

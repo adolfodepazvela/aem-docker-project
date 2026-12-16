@@ -264,6 +264,19 @@ class UIServerTest(unittest.TestCase):
         st, _, body = self.req("/api/envs")
         self.assertEqual(st, 503)
 
+    def test_dispatcher_flush_checks_the_path(self):
+        for bad in ("content/site", "/content/../etc", "/content//x", "/a b", "/x;rm"):
+            st, _, body = self.req("/api/envs/demo/dispatcher-flush", "POST", {"path": bad})
+            self.assertEqual(st, 400, bad)
+        for path, args in (("", "dispatcher flush demo"), ("/", "dispatcher flush demo"),
+                           ("/content/site/en", "dispatcher flush demo --path /content/site/en")):
+            st, _, body = self.req("/api/envs/demo/dispatcher-flush", "POST", {"path": path})
+            self.assertEqual(st, 202, body)
+            job = json.loads(body)
+            self.assertEqual(job["command"], "./aemctl " + args)
+            while self.server.JOBS[job["id"]].status == "running":
+                time.sleep(0.05)
+
     def test_git_credentials_api(self):
         st, _, body = self.req("/api/git-credentials", "POST",
                                {"scope": "github.com/org-a/site.git/", "username": "bot", "token": "tok/with:chars"})
